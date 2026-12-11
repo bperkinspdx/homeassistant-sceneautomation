@@ -244,6 +244,19 @@ rule the replay scores as `clock only`, written down in the form a controller ca
                        "arrival": {"evening": 0}}}}
 ```
 
+## Daily run (`lighting_replay.daily`)
+
+Runs the three steps above in order and keeps what they print as a report named after the last day
+the archive holds, so each morning the tables hold yesterday and there is a dated record of what
+they showed:
+
+```powershell
+.\.venv\Scripts\python.exe -m lighting_replay.daily --archive F:\ha-history --rooms rooms.toml --out tables
+```
+
+It leaves `visits.parquet`, `decisions.parquet`, `answers.parquet`, `policy.json` and
+`reports\<date>.txt` in the output directory. Schedule it shortly after the archive.
+
 ### Tests
 
 ```powershell
