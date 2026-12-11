@@ -71,7 +71,7 @@ def kitchen_evening() -> Timeline:
 
 
 def visit(timeline: Timeline, start: dt.datetime, end: dt.datetime, indications=()):
-    return describe(timeline, ROOM, Levels.of(timeline, ROOM), list(indications), start, end)
+    return describe(timeline, ROOM, Levels.of(timeline, ROOM), list(indications), None, start, end)
 
 
 def test_a_visit_records_the_lighting_it_met_kept_and_left():

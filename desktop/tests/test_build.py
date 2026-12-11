@@ -213,6 +213,7 @@ def test_the_visits_table_holds_local_time_context_and_causes(tmp_path):
     assert row["corrected"] is True
     assert (row["changes_by_person"], row["changes_by_device"], row["changes_by_automation"]) == (1, 1, 0)
     assert row["indications_limit"] == 1
+    assert row["sun_elevation"] is None
 
 
 def test_the_report_scores_the_controllers_choices(tmp_path):
@@ -252,3 +253,16 @@ def test_a_light_with_its_own_wall_control_is_set_by_switching_it_there(tmp_path
 
     assert visit.exit_look == "light.den_lamp=on@128;switch.den_plug=on"
     assert visit.changes_by == {"controller": 1, "person": 1, "wall": 1}
+
+
+def test_a_visit_records_where_the_sun_was_when_the_house_has_a_location(tmp_path):
+    path = tmp_path / "rooms.toml"
+    path.write_text(ROOMS_TOML.replace('timezone = "America/New_York"', 'timezone = "America/New_York"\nlatitude = 40.7\nlongitude = -74.0'), encoding="utf-8")
+    described = load(path)
+    root = archive_with_one_visit(tmp_path).root
+    calls = read_calls(root)
+    found = list(visits(described, read_timeline(root, described, calls), read_indications(described, calls)))
+
+    (row,) = to_table(described, found).to_pylist()
+
+    assert row["sun_elevation"] < -40

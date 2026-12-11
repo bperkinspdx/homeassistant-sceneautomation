@@ -45,6 +45,11 @@ exits non-zero if a day fails. Each day is checked against the recorder's own ro
 published. Running it again does nothing until another day completes, so a missed run is caught up by
 the next one, as long as that happens before the recorder trims the day.
 
+Nothing on the desktop notices a run that stops happening. Add
+`--home-assistant http://homeassistant.local:8123 --progress-entity input_datetime.history_archive_last_day`
+and each run writes the latest archived day to that date helper, using the access token in
+`~/.config/ha/token`. An automation in Home Assistant can then warn when the date stops advancing.
+
 ### Reading
 
 Any Parquet reader works. With DuckDB:
@@ -77,6 +82,7 @@ than the room's clear delay belong to the same stay. Each row holds:
 | `changes_by_*` | how many light changes during the stay were made by the controller, by a person through Home Assistant, by another automation, at a wall control, and at a device's own switch |
 | `indications_*` | how many times the controller flashed the room's indicator light during the stay, by meaning |
 | `context_*` | the state on arrival of each context entity the room definition names |
+| `sun_elevation`, `sun_azimuth` | where the sun was on arrival, when the room definitions give the house's `latitude` and `longitude` |
 
 A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores only whether a light
 is on, but it logs every service call with its parameters, so a light's brightness is taken from the
@@ -117,6 +123,28 @@ own_controls = ["light.kitchen_table"]  # its wall dimmer is a real choice, not 
 [rooms.kitchen.context]
 offset = "input_number.kitchen_offset"
 ```
+
+## Replay (`lighting_replay`)
+
+Scores what a predictor would have chosen for each past arrival, replaying the visits in the order
+they happened. Every prediction is made from the room's earlier visits only, and visits in the first
+few days are learned from but not scored.
+
+```powershell
+.\.venv\Scripts\python.exe -m lighting_replay.replay --visits visits.parquet
+```
+
+A prediction is right when it names both the level and the look the visit settled on. The table has
+a row per predictor and a column per room:
+
+- `controller`: what the current controller applied, which includes the offset its users maintain
+  by hand.
+- `clock only`: the most common outcome for the time-of-day slot.
+- `previous visit`: whatever the room settled on last time.
+- `model`: earlier visits vote, weighted by how much of their context matches, with no preference
+  for recent ones.
+- `model without <group>`: the same with one group of inputs left out, which shows what that group
+  adds. New inputs are added to a group in `predictors.py` and judged the same way.
 
 ### Tests
 

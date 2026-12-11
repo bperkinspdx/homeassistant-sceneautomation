@@ -43,6 +43,7 @@ class House:
     rooms: tuple[Room, ...]
     controller_accounts: frozenset[str]
     indications: dict[tuple[int, ...], str]
+    location: tuple[float, float] | None
 
     def lights(self) -> set[str]:
         return {light for room in self.rooms for light in room.lights}
@@ -62,7 +63,7 @@ def load(path: Path) -> House:
     wall control is how people are meant to set them; switching any other light at the device is
     treated as a fallback that says nothing about what was wanted. A room's `indicator` is the light
     the controller flashes to give feedback, and the top-level `indications` table names what each
-    flashed colour means.
+    flashed colour means. With `latitude` and `longitude`, each visit also records where the sun was.
     """
     with path.open("rb") as file:
         raw = tomllib.load(file)
@@ -86,4 +87,5 @@ def load(path: Path) -> House:
         rooms=rooms,
         controller_accounts=frozenset(raw.get("controller_accounts", [])),
         indications={tuple(colour): meaning for meaning, colour in raw.get("indications", {}).items()},
+        location=(raw["latitude"], raw["longitude"]) if "latitude" in raw else None,
     )

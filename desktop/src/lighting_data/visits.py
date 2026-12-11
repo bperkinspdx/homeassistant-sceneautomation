@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from .rooms import House, Room
+from .sun import position
 
 # Lights take a moment to follow the controller once someone walks in; the look a visit "met" is
 # read after that, so it is the controller's choice rather than what the previous visit left behind.
@@ -131,6 +132,7 @@ class Visit:
     look_changes: int
     changes_by: dict[str, int]
     indications: dict[str, int]
+    sun: tuple[float, float] | None
 
     @property
     def corrected(self) -> bool:
@@ -184,6 +186,7 @@ def describe(
     room: Room,
     levels: Levels,
     indications: list[tuple[dt.datetime, str]],
+    sun: tuple[float, float] | None,
     start: dt.datetime,
     end: dt.datetime,
 ) -> Visit:
@@ -205,6 +208,7 @@ def describe(
         look_changes=sum(before != after for before, after in zip(looks, looks[1:], strict=False)),
         changes_by=dict(timeline.causes(room.lights, start - _SCENE_LEAD, end)),
         indications=dict(Counter(meaning for when, meaning in indications if start - _SCENE_LEAD < when <= end)),
+        sun=sun,
     )
 
 
@@ -215,4 +219,5 @@ def visits(
     for room in house.rooms:
         levels = Levels.of(timeline, room)
         for start, end in occupied_spans(timeline.changes(room.occupancy), room.clear_delay):
-            yield describe(timeline, room, levels, indications.get(room.name, []), start, end)
+            sun = position(start, *house.location) if house.location else None
+            yield describe(timeline, room, levels, indications.get(room.name, []), sun, start, end)

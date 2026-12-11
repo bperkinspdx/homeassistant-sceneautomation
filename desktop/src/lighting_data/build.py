@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,6 +232,8 @@ def to_table(house: House, found: list[Visit]) -> pa.Table:
         "exit_look": pa.array([v.exit_look for v in found], pa.string()),
         "look_changes": pa.array([v.look_changes for v in found], pa.int32()),
         "corrected": pa.array([v.corrected for v in found], pa.bool_()),
+        "sun_elevation": pa.array([v.sun[0] if v.sun else None for v in found], pa.float64()),
+        "sun_azimuth": pa.array([v.sun[1] if v.sun else None for v in found], pa.float64()),
     }
     for made_by in CAUSES:
         columns[f"changes_by_{made_by}"] = pa.array([v.changes_by.get(made_by, 0) for v in found], pa.int32())
@@ -294,7 +297,10 @@ def main(argv: list[str] | None = None) -> int:
     timeline = read_timeline(args.archive, house, calls)
     found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(to_table(house, found), args.out, compression="zstd")
+    # Written beside the target and moved into place, so a reader never opens a half-written table.
+    incoming = args.out.with_name(args.out.name + ".incoming")
+    pq.write_table(to_table(house, found), incoming, compression="zstd")
+    os.replace(incoming, args.out)
     print(report(found))
     print(f"{len(found)} visits written to {args.out}")
     return 0
