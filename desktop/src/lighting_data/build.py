@@ -1,4 +1,4 @@
-"""Rebuild the visits and decisions tables from the history archive and report what they hold.
+"""Rebuild the visits, decisions and answers tables from the history archive and report what they hold.
 
 Usage: python -m lighting_data.build --archive <archive directory> --rooms <rooms.toml> --out <directory>
 """
@@ -18,6 +18,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from .answers import Answer, linked, read_answers
 from .decisions import ADJUSTMENTS, CORRECTION, Decision, decisions
 from .rooms import House, load
 from .visits import CAUSES, Timeline, Visit, visits
@@ -331,7 +332,23 @@ def decisions_table(house: House, made: list[Decision]) -> pa.Table:
     return pa.table(columns | _context(house, [d.context for d in made]))
 
 
-def report(found: list[Visit], made: list[Decision]) -> str:
+def answers_table(answers: list[Answer]) -> pa.Table:
+    return pa.table(
+        {
+            "asked_at": pa.array([a.asked_at for a in answers], pa.timestamp("us", tz="UTC")),
+            "question": pa.array([a.question for a in answers], pa.string()),
+            "experiment": pa.array([a.experiment for a in answers], pa.string()),
+            "room": pa.array([a.room for a in answers], pa.string()),
+            "message": pa.array([a.message for a in answers], pa.string()),
+            "outcome": pa.array([a.outcome for a in answers], pa.string()),
+            "answer": pa.array([a.answer for a in answers], pa.string()),
+            "answered_at": pa.array([a.answered_at for a in answers], pa.timestamp("us", tz="UTC")),
+            "decision": pa.array([a.decision for a in answers], pa.timestamp("us", tz="UTC")),
+        }
+    )
+
+
+def report(found: list[Visit], made: list[Decision], answers: list[Answer] = ()) -> str:
     """Per room: who or what the stays were, and how the lighting chosen at each decision fared."""
     lines = []
     by_room: dict[str, list[Visit]] = defaultdict(list)
@@ -375,6 +392,11 @@ def report(found: list[Visit], made: list[Decision]) -> str:
             f"   adjustments by an occupant: {adjusted}, of which dimming on the way out: {sum(d.leaving for d in own)}; "
             f"decisions with a light they asked for out of reach: {sum(d.dropped_out for d in own)}"
         )
+    by_question: dict[str, Counter] = defaultdict(Counter)
+    for answer in answers:
+        by_question[answer.question][answer.outcome] += 1
+    for question, outcomes in sorted(by_question.items()):
+        lines.append(f"asked on the phone, {question}: " + ", ".join(f"{outcome} {count}" for outcome, count in outcomes.most_common()))
     return "\n".join(lines)
 
 
@@ -389,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--archive", type=Path, required=True, help="directory that holds the history archive")
     parser.add_argument("--rooms", type=Path, required=True, help="TOML file that defines the rooms")
-    parser.add_argument("--out", type=Path, required=True, help="directory to write visits.parquet and decisions.parquet to")
+    parser.add_argument("--out", type=Path, required=True, help="directory to write the three tables to")
     args = parser.parse_args(argv)
 
     house = load(args.rooms)
@@ -397,11 +419,13 @@ def main(argv: list[str] | None = None) -> int:
     timeline = read_timeline(args.archive, house, calls, read_starts(args.archive))
     found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
     made = sorted(decisions(house, timeline, found), key=lambda decision: decision.moment)
+    answers = linked(read_answers(args.archive), made)
     args.out.mkdir(parents=True, exist_ok=True)
     _write(to_table(house, found), args.out / "visits.parquet")
     _write(decisions_table(house, made), args.out / "decisions.parquet")
-    print(report(found, made))
-    print(f"{len(found)} visits and {len(made)} decisions written to {args.out}")
+    _write(answers_table(answers), args.out / "answers.parquet")
+    print(report(found, made, answers))
+    print(f"{len(found)} visits, {len(made)} decisions and {len(answers)} answers written to {args.out}")
     return 0
 
 

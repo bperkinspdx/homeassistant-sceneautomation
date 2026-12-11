@@ -60,10 +60,11 @@ from read_parquet('F:/ha-history/states/*/*.parquet', hive_partitioning = true)
 where date = '2026-12-01' and entity_id = 'light.kitchen_sink_lights';
 ```
 
-## Visits and decisions (`lighting_data`)
+## Visits, decisions and answers (`lighting_data`)
 
-Rebuilds two tables from the archive: every stay in a room, and every moment during those stays at
-which the lighting was chosen. The second is what a lighting model is trained and scored on.
+Rebuilds three tables from the archive: every stay in a room, every moment during those stays at
+which the lighting was chosen, and every question the household was asked on the phone. The second
+is what a lighting model is trained and scored on.
 
 ```powershell
 .\.venv\Scripts\python.exe -m lighting_data.build --archive F:\ha-history --rooms rooms.toml --out tables
@@ -114,6 +115,25 @@ never a reason for one. Actions less than fifteen seconds apart are one decision
 Someone who walks into a room whose controller is stopped is not met with a choice, so such a stay
 has no arrival row; what they then do still counts. Whatever the controller changes by itself during
 a stay ends the choice before it and is not a decision of its own.
+
+### `answers.parquet`
+
+Home Assistant can ask the household things on the phone, and what comes back is the nearest thing
+to ground truth the tables have. Two kinds of question are read:
+
+- a "why" prompt, a notification with a reply box sent after a lighting adjustment and tagged
+  `lighting_why_<room>`;
+- a phone question, put by a script that fires a `phone_question_asked` event when it asks and a
+  `phone_question_answered` event when the question's fate is known.
+
+| Column | Meaning |
+|---|---|
+| `asked_at`, `question`, `experiment`, `message` | when it was asked, which question (`why`, or the script's id for it), what it was for, and its wording |
+| `room`, `decision` | for a "why" prompt, the room it asked about and the moment of the decision it followed |
+| `outcome` | `answered`, `dismissed` when it was swiped away, `no_answer` when it ran out of time, `not_asked` when the script declined to ask |
+| `answer`, `answered_at` | what was said, and when |
+
+Not answering is recorded like any other outcome.
 
 A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores only whether a light
 is on, but it logs every service call with its parameters, so a light's brightness is taken from the
