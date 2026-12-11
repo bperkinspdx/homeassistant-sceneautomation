@@ -10,6 +10,7 @@ from lighting_data.build import (
     Call,
     _standing_values,
     cause,
+    decisions_table,
     read_calls,
     read_indications,
     read_starts,
@@ -17,6 +18,7 @@ from lighting_data.build import (
     report,
     to_table,
 )
+from lighting_data.decisions import decisions
 from lighting_data.rooms import load
 from lighting_data.visits import visits
 
@@ -29,6 +31,7 @@ BY_SCENE, BY_HAND, BY_FLASH = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
 ROOMS_TOML = f"""
 timezone = "America/New_York"
 controller_accounts = ["{CONTROLLER}"]
+corrections_deliberate_from = "2026-12-02T00:00:00+00:00"
 
 [context]
 time_of_day = "sensor.current_tod"
@@ -49,6 +52,7 @@ level_scenes = "scene.den_level_{{}}"
 layout_changes = ["2026-11-01T00:00:00+00:00"]
 lights = ["light.den_lamp", "switch.den_plug"]
 stopped = "binary_sensor.den_stopped"
+buttons = ["event.den_up"]
 
 [rooms.den.sensors]
 radar = "binary_sensor.den_radar"
@@ -74,9 +78,10 @@ def account(identifier: str | None) -> bytes | None:
 
 def archive_with_one_visit(tmp_path) -> Archive:
     """Someone is already in the den when the history begins and leaves. Then an evening visit: the
-    controller lights the lamp dimly, someone turns it up from the app, the
-    controller flashes it twice to say a limit was reached, and later the plug is switched on at the
-    wall, which does not count as asking for it."""
+    controller lights the lamp dimly, someone turns it up from the app, the controller flashes it
+    twice to say a limit was reached, the up button is pressed at its limit, and later the plug is
+    switched on at the wall, which does not count as asking for it. The button's press from before
+    the history began is reported again when the history starts."""
     states = [
         ("sensor.current_tod", "evening", at(2), b"\x10" * 16, None),
         ("input_boolean.den_auto", "on", at(2), b"\x11" * 16, None),
@@ -84,12 +89,14 @@ def archive_with_one_visit(tmp_path) -> Archive:
         ("switch.den_plug", "off", at(2), b"\x13" * 16, None),
         ("sensor.unrelated", "42", at(2), b"\x14" * 16, None),
         ("binary_sensor.den_radar", "on", at(2, 59, 59), b"\x19" * 16, None),
+        ("event.den_up", at(1, 50).isoformat(), at(2), b"\x1a" * 16, None),
         ("binary_sensor.den", "off", at(2, 30), b"\x18" * 16, None),
         ("binary_sensor.den", "on", at(3), b"\x15" * 16, None),
         ("scene.den_level_2", at(3, 0, 1).isoformat(), at(3, 0, 1), BY_SCENE, CONTROLLER),
         ("light.den_lamp", "on", at(3, 0, 2), BY_SCENE, CONTROLLER),
         ("light.den_lamp", "on", at(3, 10), BY_HAND, PERSON),
         ("light.den_lamp", "on", at(3, 12), BY_FLASH, CONTROLLER),
+        ("event.den_up", at(3, 20).isoformat(), at(3, 20), b"\x1b" * 16, None),
         ("switch.den_plug", "on", at(3, 25), b"\x16" * 16, None),
         ("binary_sensor.den", "off", at(3, 30), b"\x17" * 16, None),
     ]
@@ -149,7 +156,8 @@ def rebuilt(tmp_path):
     root = archive_with_one_visit(tmp_path).root
     calls = read_calls(root)
     timeline = read_timeline(root, described, calls, read_starts(root))
-    return described, list(visits(described, timeline, read_indications(described, calls)))
+    found = list(visits(described, timeline, read_indications(described, calls)))
+    return described, found, list(decisions(described, timeline, found))
 
 
 def test_the_room_definition_file_describes_each_room(tmp_path):
@@ -164,7 +172,9 @@ def test_the_room_definition_file_describes_each_room(tmp_path):
     assert described.controller_accounts == {CONTROLLER}
     assert (den.sensors, den.stopped) == ({"radar": "binary_sensor.den_radar"}, "binary_sensor.den_stopped")
     assert described.nobody_home.grace == dt.timedelta(minutes=5)
-    assert {"sensor.hall_button", "binary_sensor.front_door", "binary_sensor.den_radar"} <= described.entities()
+    assert {"sensor.hall_button", "binary_sensor.front_door", "binary_sensor.den_radar", "event.den_up"} <= described.entities()
+    assert (den.buttons, den.settings) == (("event.den_up",), ("input_boolean.den_auto",))
+    assert described.deliberate_from == at(0) + dt.timedelta(days=1)
 
 
 def test_lighting_calls_are_indexed_by_the_context_they_ran_in(tmp_path):
@@ -182,25 +192,32 @@ def test_lighting_calls_are_indexed_by_the_context_they_ran_in(tmp_path):
     assert {call.colour for call in calls[BY_FLASH]} == {(255, 200, 0)}
 
 
-def test_a_visit_carries_the_brightness_each_call_asked_for(tmp_path):
-    _, (visit,) = rebuilt(tmp_path)
+def test_decisions_carry_the_brightness_each_call_asked_for(tmp_path):
+    _, (visit,), (arrival, in_app, pressed) = rebuilt(tmp_path)
 
     assert (visit.start, visit.end) == (at(3), at(3, 30))
-    assert visit.entry_look == "light.den_lamp=on@64;switch.den_plug=off"
-    assert visit.settled_look == "light.den_lamp=on@128;switch.den_plug=off"
-    assert visit.exit_look == "light.den_lamp=on@128;switch.den_plug=off"
-    assert (visit.entry_level, visit.settled_level) == (2, 2)
+    assert (arrival.look, arrival.level) == ("light.den_lamp=on@64;switch.den_plug=off", 2)
+    assert (in_app.kinds, in_app.look) == (("app",), "light.den_lamp=on@128;switch.den_plug=off")
+    assert visit.exit_look == in_app.look
     assert visit.context == {"time_of_day": "evening", "auto_mode": "on"}
 
 
+def test_a_button_counts_when_it_is_pressed_not_when_its_last_press_is_reported_again(tmp_path):
+    _, _, (arrival, in_app, pressed) = rebuilt(tmp_path)
+
+    assert (pressed.kinds, pressed.moment) == (("press",), at(3, 20))
+    assert (pressed.look, pressed.ended_by) == (in_app.look, "left")
+    assert not arrival.corrected
+
+
 def test_a_visit_tells_who_changed_its_lights(tmp_path):
-    _, (visit,) = rebuilt(tmp_path)
+    _, (visit,), _ = rebuilt(tmp_path)
 
     assert visit.changes_by == {"controller": 1, "person": 1, "device": 1}
 
 
 def test_a_visit_counts_each_indication_once_however_often_it_flashed(tmp_path):
-    _, (visit,) = rebuilt(tmp_path)
+    _, (visit,), _ = rebuilt(tmp_path)
 
     assert visit.indications == {"limit": 1}
 
@@ -220,7 +237,7 @@ def test_the_cause_of_a_change_follows_the_accounts_involved():
 
 
 def test_the_visits_table_holds_local_time_context_and_causes(tmp_path):
-    described, found = rebuilt(tmp_path)
+    described, found, _ = rebuilt(tmp_path)
 
     (row,) = to_table(described, found).to_pylist()
 
@@ -229,24 +246,39 @@ def test_the_visits_table_holds_local_time_context_and_causes(tmp_path):
     assert row["duration_s"] == 1800
     assert (row["stopped"], row["nobody_home"], row["seen_by"]) == (False, False, "radar")
     assert row["context_time_of_day"] == "evening"
-    assert row["corrected"] is True
     assert (row["changes_by_person"], row["changes_by_device"], row["changes_by_automation"]) == (1, 1, 0)
     assert row["indications_limit"] == 1
     assert row["sun_elevation"] is None
 
 
-def test_the_report_scores_the_controllers_choices(tmp_path):
-    _, found = rebuilt(tmp_path)
+def test_the_decisions_table_holds_one_row_per_decision(tmp_path):
+    described, _, made = rebuilt(tmp_path)
 
-    text = report(found)
+    arrival, in_app, pressed = decisions_table(described, made).to_pylist()
 
-    assert "den: 1 visits, 1 with a controller choice" in text
+    assert [row["kinds"] for row in (arrival, in_app, pressed)] == ["arrival", "app", "press"]
+    assert [row["chosen_by"] for row in (arrival, in_app, pressed)] == ["controller", "occupant", "occupant"]
+    assert (arrival["stood_s"], arrival["ended_by"], arrival["corrected"]) == (600, "app", False)
+    assert (arrival["level"], arrival["wanted_level"], arrival["before_level"]) == (2, 2, None)
+    assert (in_app["into_stay_s"], in_app["local_hour"]) == (600, 22 + 10 / 60)
+    assert in_app["stay"] == arrival["moment"] == at(3)
+    assert (arrival["deliberate"], arrival["nobody_home"], arrival["dropped_out"]) == (False, False, False)
+    assert not pressed["leaving"]
+    assert arrival["context_auto_mode"] == "on"
+
+
+def test_the_report_says_who_was_there_and_how_the_choices_fared(tmp_path):
+    _, found, made = rebuilt(tmp_path)
+
+    text = report(found, made)
+
+    assert "den: 1 visits, 0 with the controller stopped on arrival, 0 while nobody was home" in text
+    assert "seen by: radar 1" in text
     assert "by a person: 1, at its wall control: 0, at a fallback switch: 1" in text
     assert "indications: limit 1" in text
-    assert "controller stopped on arrival: 0, detections while nobody was home: 0" in text
-    assert "seen by: radar 1" in text
-    assert "choice kept: 0%" in text
-    assert "evening" in text
+    assert "arrivals met with a choice: 1, of which the controller applied a level in 1; corrected within 2 minutes: 0" in text
+    assert "later decisions: app 1, press 1" in text
+    assert "adjustments by an occupant: 2, of which dimming on the way out: 0" in text
 
 
 def test_what_held_before_the_history_begins_is_taken_only_from_what_the_rows_show():
@@ -287,8 +319,11 @@ def test_a_visit_records_where_the_sun_was_when_the_house_has_a_location(tmp_pat
     described = load(path)
     root = archive_with_one_visit(tmp_path).root
     calls = read_calls(root)
-    found = list(visits(described, read_timeline(root, described, calls, []), read_indications(described, calls)))
+    timeline = read_timeline(root, described, calls, [])
+    found = list(visits(described, timeline, read_indications(described, calls)))
 
     (row,) = to_table(described, found).to_pylist()
+    arrival = decisions_table(described, list(decisions(described, timeline, found))).to_pylist()[0]
 
     assert row["sun_elevation"] < -40
+    assert arrival["sun_elevation"] == row["sun_elevation"]

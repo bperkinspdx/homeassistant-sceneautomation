@@ -1,6 +1,6 @@
-"""Score lighting predictors by replaying past visits in the order they happened.
+"""Score lighting predictors by replaying past decisions in the order they happened.
 
-Usage: python -m lighting_replay.replay --visits <visits.parquet> [--warm-up-days 3]
+Usage: python -m lighting_replay.replay --decisions <decisions.parquet> [--warm-up-days 3]
 """
 
 from __future__ import annotations
@@ -13,9 +13,11 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from .predictors import GROUPS, Predictor, Visit, clock, controller, label, nearest, previous
+from .predictors import GROUPS, Decision, Predictor, clock, controller, label, nearest, previous
 
 _ALL_INPUTS = tuple(name for names in GROUPS.values() for name in names)
+# Long enough to notice the lighting and reach a switch.
+_TIME_TO_OBJECT = 300
 
 
 def predictors() -> dict[str, Predictor]:
@@ -23,7 +25,7 @@ def predictors() -> dict[str, Predictor]:
     found: dict[str, Predictor] = {
         "controller": controller,
         "clock only": clock,
-        "previous visit": previous,
+        "previous decision": previous,
         "model": nearest(_ALL_INPUTS),
     }
     for group, names in GROUPS.items():
@@ -32,43 +34,48 @@ def predictors() -> dict[str, Predictor]:
 
 
 def replay(
-    visits: list[Visit],
+    decisions: list[Decision],
     candidates: dict[str, Predictor],
     warm_up: dt.timedelta,
-    counts: Callable[[Visit], bool] = lambda visit: True,
+    counts: Callable[[Decision], bool] = lambda decision: True,
 ) -> dict[str, dict[str, tuple[int, int]]]:
-    """For each room and predictor, how many scored visits it got right out of how many.
+    """For each room and predictor, how many scored arrivals it got right out of how many.
 
-    `counts` narrows which visits are scored; every visit is still learned from.
+    Every prediction is made from the room's earlier decisions only, so nothing is scored on data it
+    learned from. What is scored is an arrival at which the current controller applied a level, so
+    every predictor answers the same questions; `counts` narrows that further. Arrivals during the
+    warm-up are learned from but not scored.
 
-    Every prediction is made from the room's earlier visits only, so nothing is scored on data it
-    learned from. Visits during the warm-up are learned from but not scored, and only visits where
-    the current controller chose a level are scored, so every predictor answers the same questions.
-    A detection while nobody was home is not a person, and someone walking into a room whose
-    controller is stopped is not met with a choice, so neither is scored or learned from.
+    What is learned from is every decision at which somebody or the controller set the lighting, or
+    which an occupant then corrected. Dimming the lights on the way out is about an empty room, and a
+    detection while nobody was home is not a person, so neither teaches what an occupant wants.
     """
-    ordered = sorted(visits, key=lambda visit: visit["start"])
-    scoring_starts = ordered[0]["start"] + warm_up if ordered else None
-    earlier: dict[tuple, list[Visit]] = defaultdict(list)
+    ordered = sorted(decisions, key=lambda decision: decision["moment"])
+    scoring_starts = ordered[0]["moment"] + warm_up if ordered else None
+    earlier: dict[tuple, list[Decision]] = defaultdict(list)
     scores: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-    for visit in ordered:
-        if visit["nobody_home"] or visit["stopped"]:
+    for decision in ordered:
+        if decision["nobody_home"]:
             continue
-        seen = earlier[(visit["room"], visit["layout"])]
-        if visit["entry_level"] is not None and visit["start"] >= scoring_starts and counts(visit):
+        seen = earlier[(decision["room"], decision["layout"])]
+        arrival = decision["kinds"] == "arrival" and decision["level"] is not None
+        if arrival and decision["moment"] >= scoring_starts and counts(decision):
             for name, predict in candidates.items():
-                tally = scores[visit["room"]][name]
-                tally[0] += predict(seen, visit) == label(visit)
+                tally = scores[decision["room"]][name]
+                tally[0] += predict(seen, decision) == label(decision)
                 tally[1] += 1
-        seen.append(visit)
+        if not decision["leaving"] and (decision["chosen_by"] != "nobody" or decision["corrected"]):
+            seen.append(decision)
     return {room: {name: (right, total) for name, (right, total) in by_name.items()} for room, by_name in scores.items()}
 
 
 def report(scores: dict[str, dict[str, tuple[int, int]]], names: list[str]) -> str:
+    if not scores:
+        return "nothing to score"
     rooms = sorted(scores)
     width = max(len(name) for name in names)
     lines = [f"{'':<{width}}  " + "  ".join(f"{room:>13}" for room in [*rooms, "all rooms"])]
-    lines.append(f"{'visits scored':<{width}}  " + "  ".join(
+    lines.append(f"{'arrivals scored':<{width}}  " + "  ".join(
         f"{count:>13}" for count in [*(scores[room][names[0]][1] for room in rooms), sum(scores[room][names[0]][1] for room in rooms)]
     ))
     for name in names:
@@ -80,20 +87,25 @@ def report(scores: dict[str, dict[str, tuple[int, int]]], names: list[str]) -> s
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--visits", type=Path, required=True, help="Parquet file of visits")
+    parser.add_argument("--decisions", type=Path, required=True, help="Parquet file of decisions")
     parser.add_argument("--warm-up-days", type=float, default=3, help="days learned from before scoring starts")
     args = parser.parse_args(argv)
 
     candidates = predictors()
-    visits = pq.read_table(args.visits).to_pylist()
+    decisions = pq.read_table(args.decisions).to_pylist()
     warm_up = dt.timedelta(days=args.warm_up_days)
     # Most arrivals are left as the controller lit them, so a score over all of them mostly measures
-    # agreement with the controller. The arrivals someone changed are where a predictor is tested.
+    # agreement with the controller. The arrivals an occupant corrected are where a predictor is
+    # tested; the ones left alone long enough to have objected are the next best evidence.
     for title, counts in (
-        ("All scored arrivals", lambda visit: True),
-        ("Arrivals whose lighting was changed during the stay", lambda visit: visit["corrected"]),
+        ("All scored arrivals", lambda decision: True),
+        ("Arrivals an occupant corrected", lambda decision: decision["corrected"]),
+        (
+            "Arrivals left alone for five minutes or more",
+            lambda decision: not decision["corrected"] and decision["stood_s"] >= _TIME_TO_OBJECT,
+        ),
     ):
-        scores = replay(visits, candidates, warm_up, counts)
+        scores = replay(decisions, candidates, warm_up, counts)
         print(f"{title}\n{report(scores, list(candidates))}\n")
     return 0
 

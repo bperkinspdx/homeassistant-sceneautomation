@@ -24,6 +24,9 @@ class Room:
     layout_changes: tuple[dt.datetime, ...]
     sensors: dict[str, str]
     stopped: str | None
+    buttons: tuple[str, ...]
+    activity: dict[str, str]
+    settings: tuple[str, ...]
 
     def scene_levels(self) -> dict[str, int]:
         """Scene entity id to level number, for the scenes the current controller steps through."""
@@ -37,6 +40,7 @@ class Room:
 
     def entities(self) -> set[str]:
         found = {self.occupancy, *self.lights, *self.context.values(), *self.scene_levels(), *self.sensors.values()}
+        found |= {*self.buttons, *self.activity.values()}
         return found | ({self.stopped} if self.stopped else set())
 
 
@@ -59,12 +63,16 @@ class House:
     indications: dict[tuple[int, ...], str]
     location: tuple[float, float] | None
     nobody_home: Departure | None
+    deliberate_from: dt.datetime | None
 
     def lights(self) -> set[str]:
         return {light for room in self.rooms for light in room.lights}
 
     def own_controls(self) -> set[str]:
         return set().union(*(room.own_controls for room in self.rooms))
+
+    def buttons(self) -> set[str]:
+        return {button for room in self.rooms for button in room.buttons}
 
     def entities(self) -> set[str]:
         found = set().union(*(room.entities() for room in self.rooms))
@@ -86,6 +94,12 @@ def load(path: Path) -> House:
     `nobody_home` table gives the entity states with which the household signals that it is leaving
     (`after`), the one that shows someone is back (`until`), and `grace_seconds` during which
     people are still on their way out.
+
+    What occupants do is read from a room's `buttons`, event entities whose state is the time of the
+    last press that asked the controller for something; from its `activity` entities, such as a
+    television, whose state says what is going on in the room; and from a person changing a light or
+    one of the room's own context entities in the app. `corrections_deliberate_from` is the moment
+    from which the household corrects lighting on purpose, knowing that it is being learned from.
     """
     with path.open("rb") as file:
         raw = tomllib.load(file)
@@ -103,10 +117,14 @@ def load(path: Path) -> House:
             layout_changes=tuple(sorted(dt.datetime.fromisoformat(text) for text in spec.get("layout_changes", []))),
             sensors=dict(spec.get("sensors", {})),
             stopped=spec.get("stopped"),
+            buttons=tuple(spec.get("buttons", [])),
+            activity=dict(spec.get("activity", {})),
+            settings=tuple(spec.get("context", {}).values()),
         )
         for name, spec in raw["rooms"].items()
     )
     leaving = raw.get("nobody_home")
+    deliberate = raw.get("corrections_deliberate_from")
     return House(
         timezone=ZoneInfo(raw["timezone"]),
         rooms=rooms,
@@ -121,4 +139,5 @@ def load(path: Path) -> House:
             returned=leaving["until"]["state"],
             grace=dt.timedelta(seconds=leaving["grace_seconds"]),
         ),
+        deliberate_from=dt.datetime.fromisoformat(deliberate) if deliberate else None,
     )

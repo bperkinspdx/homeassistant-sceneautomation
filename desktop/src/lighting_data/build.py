@@ -1,6 +1,6 @@
-"""Rebuild the visits table from the history archive and report how the current controller does.
+"""Rebuild the visits and decisions tables from the history archive and report what they hold.
 
-Usage: python -m lighting_data.build --archive <archive directory> --rooms <rooms.toml> --out <visits.parquet>
+Usage: python -m lighting_data.build --archive <archive directory> --rooms <rooms.toml> --out <directory>
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from .decisions import ADJUSTMENTS, CORRECTION, Decision, decisions
 from .rooms import House, load
 from .visits import CAUSES, Timeline, Visit, visits
 
@@ -31,6 +32,9 @@ _TWO_STATE = ("input_boolean.", "binary_sensor.")
 _BEFORE_START = dt.timedelta(minutes=2)
 # Flashes of one indication follow each other within a couple of seconds.
 _SAME_INDICATION = dt.timedelta(seconds=5)
+# A button's state is the time of its last press. A row written longer after that time than this is
+# the old press being reported again, as when Home Assistant starts.
+_PRESS_LAG = dt.timedelta(seconds=5)
 
 Change = tuple[str, dt.datetime, str | None, str | None]
 Window = tuple[dt.datetime, dt.datetime]
@@ -185,7 +189,7 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], s
         )
         .sort_by("last_updated")
     )
-    lights, own_controls = house.lights(), house.own_controls()
+    lights, own_controls, buttons = house.lights(), house.own_controls(), house.buttons()
     indicators = {room.indicator for room in house.rooms}
     brightness: dict[str, int] = {}
     changes: list[Change] = []
@@ -193,10 +197,11 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], s
         *(rows[name].to_pylist() for name in rows.column_names), strict=True
     ):
         value = None if state in _ABSENT else state
-        made_by = None
+        if entity in buttons and not _pressed(value, when):
+            continue
+        made = calls.get(context, [])
+        made_by = cause(made, _hex(account), parent is not None, house.controller_accounts)
         if entity in lights:
-            made = calls.get(context, [])
-            made_by = cause(made, _hex(account), parent is not None, house.controller_accounts)
             if made_by == "device" and entity in own_controls:
                 made_by = "wall"
             if entity in indicators and _is_indication(made, house.controller_accounts):
@@ -217,6 +222,17 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], s
     for entity, when, value, made_by in changes:
         timeline.add(entity, when, value, made_by)
     return timeline
+
+
+def _pressed(state: str | None, written: dt.datetime) -> bool:
+    """Whether a button's row is a press happening, not an earlier press being reported again."""
+    if state is None:
+        return False
+    try:
+        pressed = dt.datetime.fromisoformat(state)
+    except ValueError:
+        return False
+    return abs(written - pressed) <= _PRESS_LAG
 
 
 def _standing_values(changes: list[Change], starts: list[Window]) -> dict[str, str]:
@@ -245,63 +261,93 @@ def _standing_values(changes: list[Change], starts: list[Window]) -> dict[str, s
     return standing
 
 
+def _when(house: House, moments: list[dt.datetime]) -> dict[str, pa.Array]:
+    local = [moment.astimezone(house.timezone) for moment in moments]
+    return {
+        "local_hour": pa.array([t.hour + t.minute / 60 for t in local], pa.float64()),
+        "weekday": pa.array([t.weekday() for t in local], pa.int8()),
+    }
+
+
+def _context(house: House, contexts: list[dict[str, str | None]]) -> dict[str, pa.Array]:
+    names = sorted({name for room in house.rooms for name in room.context})
+    return {f"context_{name}": pa.array([context.get(name) for context in contexts], pa.string()) for name in names}
+
+
+def _sun(positions: list[tuple[float, float] | None]) -> dict[str, pa.Array]:
+    return {
+        "sun_elevation": pa.array([sun[0] if sun else None for sun in positions], pa.float64()),
+        "sun_azimuth": pa.array([sun[1] if sun else None for sun in positions], pa.float64()),
+    }
+
+
 def to_table(house: House, found: list[Visit]) -> pa.Table:
-    context = sorted({name for room in house.rooms for name in room.context})
-    local = [visit.start.astimezone(house.timezone) for visit in found]
     columns = {
         "room": pa.array([v.room for v in found], pa.string()),
         "layout": pa.array([v.layout for v in found], pa.int16()),
         "start": pa.array([v.start for v in found], pa.timestamp("us", tz="UTC")),
         "end": pa.array([v.end for v in found], pa.timestamp("us", tz="UTC")),
         "duration_s": pa.array([(v.end - v.start).total_seconds() for v in found], pa.float64()),
+        **_when(house, [v.start for v in found]),
         "stopped": pa.array([v.stopped for v in found], pa.bool_()),
         "nobody_home": pa.array([v.nobody_home for v in found], pa.bool_()),
         "seen_by": pa.array(["+".join(v.seen_by) for v in found], pa.string()),
-        "local_hour": pa.array([t.hour + t.minute / 60 for t in local], pa.float64()),
-        "weekday": pa.array([t.weekday() for t in local], pa.int8()),
-        "entry_level": pa.array([v.entry_level for v in found], pa.int8()),
-        "settled_level": pa.array([v.settled_level for v in found], pa.int8()),
-        "entry_look": pa.array([v.entry_look for v in found], pa.string()),
-        "settled_look": pa.array([v.settled_look for v in found], pa.string()),
         "exit_look": pa.array([v.exit_look for v in found], pa.string()),
-        "look_changes": pa.array([v.look_changes for v in found], pa.int32()),
-        "corrected": pa.array([v.corrected for v in found], pa.bool_()),
-        "sun_elevation": pa.array([v.sun[0] if v.sun else None for v in found], pa.float64()),
-        "sun_azimuth": pa.array([v.sun[1] if v.sun else None for v in found], pa.float64()),
+        **_sun([v.sun for v in found]),
     }
     for made_by in CAUSES:
         columns[f"changes_by_{made_by}"] = pa.array([v.changes_by.get(made_by, 0) for v in found], pa.int32())
     for meaning in sorted({*house.indications.values(), *(m for v in found for m in v.indications)}):
         columns[f"indications_{meaning}"] = pa.array([v.indications.get(meaning, 0) for v in found], pa.int32())
-    for name in context:
-        columns[f"context_{name}"] = pa.array([v.context.get(name) for v in found], pa.string())
-    return pa.table(columns)
+    return pa.table(columns | _context(house, [v.context for v in found]))
 
 
-def report(found: list[Visit]) -> str:
-    """How often the controller's choice stood, next to the best any clock-only rule could do.
+def decisions_table(house: House, made: list[Decision]) -> pa.Table:
+    columns = {
+        "room": pa.array([d.room for d in made], pa.string()),
+        "layout": pa.array([d.layout for d in made], pa.int16()),
+        "stay": pa.array([d.stay for d in made], pa.timestamp("us", tz="UTC")),
+        "moment": pa.array([d.moment for d in made], pa.timestamp("us", tz="UTC")),
+        "into_stay_s": pa.array([(d.moment - d.stay).total_seconds() for d in made], pa.float64()),
+        **_when(house, [d.moment for d in made]),
+        "kinds": pa.array(["+".join(d.kinds) for d in made], pa.string()),
+        "changed": pa.array([";".join(f"{name}={value}" for name, value in d.changed.items()) for d in made], pa.string()),
+        "chosen_by": pa.array([d.chosen_by for d in made], pa.string()),
+        "before_look": pa.array([d.before_look for d in made], pa.string()),
+        "before_level": pa.array([d.before_level for d in made], pa.int8()),
+        "look": pa.array([d.look for d in made], pa.string()),
+        "level": pa.array([d.level for d in made], pa.int8()),
+        "stood_s": pa.array([d.stood.total_seconds() for d in made], pa.float64()),
+        "ended_by": pa.array([d.ended_by for d in made], pa.string()),
+        "wanted_look": pa.array([d.wanted_look for d in made], pa.string()),
+        "wanted_level": pa.array([d.wanted_level for d in made], pa.int8()),
+        "corrected": pa.array([d.corrected for d in made], pa.bool_()),
+        "leaving": pa.array([d.leaving for d in made], pa.bool_()),
+        "dropped_out": pa.array([d.dropped_out for d in made], pa.bool_()),
+        "nobody_home": pa.array([d.nobody_home for d in made], pa.bool_()),
+        "deliberate": pa.array([d.deliberate for d in made], pa.bool_()),
+        **_sun([d.sun for d in made]),
+    }
+    return pa.table(columns | _context(house, [d.context for d in made]))
 
-    Only visits where the controller applied a level on arrival are scored. The clock-only ceiling
-    picks, with hindsight, the single best look and level for each room and time of day, so what it
-    still gets wrong can only be fixed by context beyond the clock.
-    """
+
+def report(found: list[Visit], made: list[Decision]) -> str:
+    """Per room: who or what the stays were, and how the lighting chosen at each decision fared."""
     lines = []
     by_room: dict[str, list[Visit]] = defaultdict(list)
     for visit in found:
         by_room[visit.room].append(visit)
     for room, all_visits in by_room.items():
-        acted = [v for v in all_visits if v.entry_level is not None]
-        touched = {made_by: sum(bool(v.changes_by.get(made_by)) for v in all_visits) for made_by in ("person", "wall", "device")}
-        lines.append(f"{room}: {len(all_visits)} visits, {len(acted)} with a controller choice")
         empty = [v for v in all_visits if v.nobody_home]
         lines.append(
-            f"   controller stopped on arrival: {sum(v.stopped for v in all_visits)}, "
-            f"detections while nobody was home: {len(empty)}"
+            f"{room}: {len(all_visits)} visits, {sum(v.stopped for v in all_visits)} with the controller stopped "
+            f"on arrival, {len(empty)} while nobody was home"
         )
         for title, group in (("seen by", [v for v in all_visits if not v.nobody_home]), ("seen by, nobody home", empty)):
             seen = Counter("+".join(v.seen_by) or "no sensor named" for v in group)
             if any(v.seen_by for v in group):
                 lines.append(f"   {title}: " + ", ".join(f"{names} {count}" for names, count in seen.most_common()))
+        touched = {made_by: sum(bool(v.changes_by.get(made_by)) for v in all_visits) for made_by in ("person", "wall", "device")}
         lines.append(
             f"   visits with a light changed through Home Assistant by a person: {touched['person']}, "
             f"at its wall control: {touched['wall']}, at a fallback switch: {touched['device']}"
@@ -309,43 +355,53 @@ def report(found: list[Visit]) -> str:
         signalled = sum((Counter(v.indications) for v in all_visits), Counter())
         if signalled:
             lines.append("   indications: " + ", ".join(f"{meaning} {count}" for meaning, count in signalled.most_common()))
-        if not acted:
-            continue
-        kept = sum(not v.corrected for v in acted)
-        groups: dict[tuple, Counter] = defaultdict(Counter)
-        for v in acted:
-            groups[(v.layout, v.context.get("time_of_day"))][(v.settled_look, v.settled_level)] += 1
-        ceiling = sum(counts.most_common(1)[0][1] for counts in groups.values())
+        own = [d for d in made if d.room == room and not d.nobody_home]
+        arrivals = [d for d in own if d.kinds == ("arrival",)]
+        chosen = [d for d in arrivals if d.level is not None]
         lines.append(
-            f"   choice kept: {100 * kept / len(acted):.0f}%   clock-only ceiling: {100 * ceiling / len(acted):.0f}%"
+            f"   arrivals met with a choice: {len(arrivals)}, of which the controller applied a level in {len(chosen)}; "
+            f"corrected within {CORRECTION.total_seconds() / 60:.0f} minutes: {sum(d.corrected for d in chosen)}"
         )
-        by_time: dict[str | None, list[Visit]] = defaultdict(list)
-        for v in acted:
-            by_time[v.context.get("time_of_day")].append(v)
-        for time_of_day, group in sorted(by_time.items(), key=lambda item: -len(item[1])):
-            changed = sum(v.corrected for v in group)
-            lines.append(f"   {time_of_day or 'unknown':<14} {len(group):>4} visits, {100 * changed / len(group):3.0f}% changed")
+        later = Counter("+".join(d.kinds) for d in own if d.kinds != ("arrival",))
+        if later:
+            lines.append("   later decisions: " + ", ".join(f"{kinds} {count}" for kinds, count in later.most_common()))
+        cut_short = Counter(d.ended_by for d in own if d.ended_by in ("controller", "automation"))
+        lines.append(
+            f"   choices ended by the controller changing the lighting by itself: {cut_short['controller']}, "
+            f"by another automation: {cut_short['automation']}"
+        )
+        adjusted = sum(bool(ADJUSTMENTS & set(d.kinds)) for d in own)
+        lines.append(
+            f"   adjustments by an occupant: {adjusted}, of which dimming on the way out: {sum(d.leaving for d in own)}; "
+            f"decisions with a light they asked for out of reach: {sum(d.dropped_out for d in own)}"
+        )
     return "\n".join(lines)
+
+
+def _write(table: pa.Table, path: Path) -> None:
+    # Written beside the target and moved into place, so a reader never opens a half-written table.
+    incoming = path.with_name(path.name + ".incoming")
+    pq.write_table(table, incoming, compression="zstd")
+    os.replace(incoming, path)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--archive", type=Path, required=True, help="directory that holds the history archive")
     parser.add_argument("--rooms", type=Path, required=True, help="TOML file that defines the rooms")
-    parser.add_argument("--out", type=Path, required=True, help="Parquet file to write the visits to")
+    parser.add_argument("--out", type=Path, required=True, help="directory to write visits.parquet and decisions.parquet to")
     args = parser.parse_args(argv)
 
     house = load(args.rooms)
     calls = read_calls(args.archive)
     timeline = read_timeline(args.archive, house, calls, read_starts(args.archive))
     found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Written beside the target and moved into place, so a reader never opens a half-written table.
-    incoming = args.out.with_name(args.out.name + ".incoming")
-    pq.write_table(to_table(house, found), incoming, compression="zstd")
-    os.replace(incoming, args.out)
-    print(report(found))
-    print(f"{len(found)} visits written to {args.out}")
+    made = sorted(decisions(house, timeline, found), key=lambda decision: decision.moment)
+    args.out.mkdir(parents=True, exist_ok=True)
+    _write(to_table(house, found), args.out / "visits.parquet")
+    _write(decisions_table(house, made), args.out / "decisions.parquet")
+    print(report(found, made))
+    print(f"{len(found)} visits and {len(made)} decisions written to {args.out}")
     return 0
 
 

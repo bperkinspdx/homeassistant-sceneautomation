@@ -1,4 +1,4 @@
-"""Visits: each stay in a room, with the lighting it met, kept and left."""
+"""Visits: each stay in a room, with what is known about who or what was there."""
 
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ from dataclasses import dataclass
 from .rooms import Departure, House, Room
 from .sun import position
 
-# Lights take a moment to follow the controller once someone walks in; the look a visit "met" is
-# read after that, so it is the controller's choice rather than what the previous visit left behind.
+# Lights take a moment to follow whoever set them, so lighting is read once that has passed.
 SETTLE = dt.timedelta(seconds=15)
 # A level scene fired this long before occupancy is still the controller reacting to the same arrival.
-_SCENE_LEAD = dt.timedelta(seconds=5)
+SCENE_LEAD = dt.timedelta(seconds=5)
 
 _UNKNOWN = "?"
 
@@ -67,7 +66,7 @@ class Timeline:
                 return values[position]
         return next((value for value in values[:known] if value is not None), None)
 
-    def was(self, entity: str, value: str, after: dt.datetime, until: dt.datetime) -> bool:
+    def was(self, entity: str, value: str | None, after: dt.datetime, until: dt.datetime) -> bool:
         """Whether the entity had the value at any moment from `after` to `until`."""
         times = self._times[entity]
         held_at_start = max(bisect.bisect_right(times, after) - 1, 0)
@@ -83,6 +82,31 @@ class Timeline:
             times = self._times[entity]
             moments.update(times[bisect.bisect_right(times, after) : bisect.bisect_right(times, until)])
         return sorted(moments)
+
+    def changed_by(
+        self, entities: tuple[str, ...], cause: str, after: dt.datetime, until: dt.datetime
+    ) -> list[dt.datetime]:
+        """Moments in (after, until] at which the cause changed any of the entities."""
+        moments: set[dt.datetime] = set()
+        for entity in entities:
+            times = self._times[entity]
+            for index in range(bisect.bisect_right(times, after), bisect.bisect_right(times, until)):
+                if self._decided[entity][index] and self._causes[entity][index] == cause:
+                    moments.add(times[index])
+        return sorted(moments)
+
+    def set_by(self, entities: tuple[str, ...], after: dt.datetime, until: dt.datetime) -> set[str | None]:
+        """Who gave the entities the values they took in (after, until], a return from dropping out included."""
+        found: set[str | None] = set()
+        for entity in entities:
+            times = self._times[entity]
+            span = slice(bisect.bisect_right(times, after), bisect.bisect_right(times, until))
+            found.update(
+                cause
+                for cause, value in zip(self._causes[entity][span], self._values[entity][span], strict=True)
+                if value is not None
+            )
+        return found
 
     def causes(self, entities: tuple[str, ...], after: dt.datetime, until: dt.datetime) -> Counter:
         """How many changes of the entities in (after, until] each cause made."""
@@ -139,25 +163,10 @@ class Visit:
     stopped: bool
     nobody_home: bool
     seen_by: tuple[str, ...]
-    entry_level: int | None
-    settled_level: int | None
-    entry_look: str
-    settled_look: str
     exit_look: str
-    look_changes: int
     changes_by: dict[str, int]
     indications: dict[str, int]
     sun: tuple[float, float] | None
-
-    @property
-    def corrected(self) -> bool:
-        """Whether the lighting the visit mostly had differs from the lighting it met.
-
-        A level change counts even when the look is the same, because a look only carries the
-        brightness that some recorded call asked for.
-        """
-        level_changed = self.entry_level is not None and self.settled_level != self.entry_level
-        return self.settled_look != self.entry_look or level_changed
 
 
 def occupied_spans(
@@ -202,28 +211,15 @@ def look(timeline: Timeline, room: Room, when: dt.datetime) -> str:
     return ";".join(f"{light}={timeline.asked(light, when) or _UNKNOWN}" for light in room.lights)
 
 
-def _longest_held(values: list, moments: list[dt.datetime], end: dt.datetime):
-    """The value that was in effect for the most time; the earliest wins a tie."""
-    held: dict = defaultdict(dt.timedelta)
-    for value, moment, following in zip(values, moments, [*moments[1:], end], strict=True):
-        held[value] += following - moment
-    return max(held, key=held.__getitem__)
-
-
 def describe(
     timeline: Timeline,
     room: Room,
-    levels: Levels,
     indications: list[tuple[dt.datetime, str]],
     sun: tuple[float, float] | None,
     start: dt.datetime,
     end: dt.datetime,
     nobody_home: bool = False,
 ) -> Visit:
-    met = min(start + SETTLE, end)
-    look_moments = [met, *timeline.change_times(room.lights, met, end)]
-    looks = [look(timeline, room, moment) for moment in look_moments]
-    level_moments = [met, *levels.change_times(met, end)]
     return Visit(
         room=room.name,
         layout=room.layout_at(start),
@@ -233,14 +229,9 @@ def describe(
         stopped=room.stopped is not None and timeline.at(room.stopped, start) == "on",
         nobody_home=nobody_home,
         seen_by=tuple(sorted(name for name, sensor in room.sensors.items() if timeline.was(sensor, "on", start, end))),
-        entry_level=levels.chosen_between(start - _SCENE_LEAD, met),
-        settled_level=_longest_held([levels.at(moment) for moment in level_moments], level_moments, end),
-        entry_look=looks[0],
-        settled_look=_longest_held(looks, look_moments, end),
         exit_look=look(timeline, room, end),
-        look_changes=sum(before != after for before, after in zip(looks, looks[1:], strict=False)),
-        changes_by=dict(timeline.causes(room.lights, start - _SCENE_LEAD, end)),
-        indications=dict(Counter(meaning for when, meaning in indications if start - _SCENE_LEAD < when <= end)),
+        changes_by=dict(timeline.causes(room.lights, start - SCENE_LEAD, end)),
+        indications=dict(Counter(meaning for when, meaning in indications if start - SCENE_LEAD < when <= end)),
         sun=sun,
     )
 
@@ -251,11 +242,10 @@ def visits(
     """Every visit to every room. `indications` holds, per room, when the controller signalled what."""
     empty = empty_house(timeline, house.nobody_home)
     for room in house.rooms:
-        levels = Levels.of(timeline, room)
         for start, end in occupied_spans(timeline.changes(room.occupancy), room.clear_delay):
             # A stay already under way when the history begins has no arrival to learn from.
             if start == timeline.begins:
                 continue
             sun = position(start, *house.location) if house.location else None
             nobody_home = any(left <= start < back for left, back in empty)
-            yield describe(timeline, room, levels, indications.get(room.name, []), sun, start, end, nobody_home)
+            yield describe(timeline, room, indications.get(room.name, []), sun, start, end, nobody_home)

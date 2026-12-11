@@ -60,14 +60,16 @@ from read_parquet('F:/ha-history/states/*/*.parquet', hive_partitioning = true)
 where date = '2026-12-01' and entity_id = 'light.kitchen_sink_lights';
 ```
 
-## Visits (`lighting_data`)
+## Visits and decisions (`lighting_data`)
 
-Rebuilds, from the archive, every stay in a room and the lighting it met, kept and left. This is the
-table a lighting model is trained and scored on.
+Rebuilds two tables from the archive: every stay in a room, and every moment during those stays at
+which the lighting was chosen. The second is what a lighting model is trained and scored on.
 
 ```powershell
-.\.venv\Scripts\python.exe -m lighting_data.build --archive F:\ha-history --rooms rooms.toml --out visits.parquet
+.\.venv\Scripts\python.exe -m lighting_data.build --archive F:\ha-history --rooms rooms.toml --out tables
 ```
+
+### `visits.parquet`
 
 A stay starts when a room's occupancy sensor turns on and ends when it turns off; absences shorter
 than the room's clear delay belong to the same stay. Each row holds:
@@ -79,13 +81,39 @@ than the room's clear delay belong to the same stay. Each row holds:
 | `stopped` | whether the controller was leaving the room alone when the stay began, so nobody was met with a choice |
 | `nobody_home` | whether the stay began while the house was empty, so whatever the sensors saw was not a person |
 | `seen_by` | which of the room's named sensors detected something during the stay |
-| `entry_level`, `settled_level` | the level the current controller applied on arrival, and the level in effect for most of the stay |
-| `entry_look`, `settled_look`, `exit_look` | the lighting asked for shortly after arrival, for most of the stay, and at the end |
-| `look_changes`, `corrected` | how often the lighting changed, and whether what the stay mostly had differs from what it met |
+| `exit_look` | the lighting asked for when the stay ended |
 | `changes_by_*` | how many light changes during the stay were made by the controller, by a person through Home Assistant, by another automation, at a wall control, and at a device's own switch |
 | `indications_*` | how many times the controller flashed the room's indicator light during the stay, by meaning |
 | `context_*` | the state on arrival of each context entity the room definition names |
 | `sun_elevation`, `sun_azimuth` | where the sun was on arrival, when the room definitions give the house's `latitude` and `longitude` |
+
+### `decisions.parquet`
+
+Lighting is decided when someone arrives and whenever an occupant does something: presses a button,
+changes a light in the app or at its wall control, or changes what is going on in the room, such as
+switching the television on. Time passing, daylight and sensor readings are context for a decision,
+never a reason for one. Actions less than fifteen seconds apart are one decision. Each row holds:
+
+| Column | Meaning |
+|---|---|
+| `room`, `layout`, `stay` | the room, its arrangement of fixtures, and the start of the stay the decision belongs to |
+| `moment`, `into_stay_s`, `local_hour`, `weekday` | when the decision was made |
+| `kinds` | `arrival`, or what the occupant did: `press`, `app`, `wall`, or the name of an activity such as `tv`, joined by `+` |
+| `changed` | what an activity became, such as `tv=playing` |
+| `chosen_by` | `controller` for an arrival it lit, `occupant` for an adjustment, `nobody` when the lighting was left as it was |
+| `before_look`, `before_level` | the lighting just before |
+| `look`, `level` | the lighting once the decision had taken effect |
+| `stood_s`, `ended_by` | how long that lighting stood, and what ended it: the next decision's kinds, `left`, or `controller` or `automation` changing the lighting by itself |
+| `wanted_look`, `wanted_level`, `corrected` | the lighting the occupant turned out to want: what they changed it to within two minutes, otherwise what was chosen |
+| `leaving` | whether this was someone dimming the lights and being gone within thirty seconds, which says nothing against the lighting the room had |
+| `dropped_out` | whether a light the look asks for was unreachable while it stood, so the room was darker than the look says |
+| `nobody_home` | whether the stay began while the house was empty |
+| `deliberate` | whether the household was correcting lighting on purpose by then |
+| `context_*`, `sun_elevation`, `sun_azimuth` | the context and the sun at the moment of decision |
+
+Someone who walks into a room whose controller is stopped is not met with a choice, so such a stay
+has no arrival row; what they then do still counts. Whatever the controller changes by itself during
+a stay ends the choice before it and is not a decision of its own.
 
 A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores only whether a light
 is on, but it logs every service call with its parameters, so a light's brightness is taken from the
@@ -100,15 +128,15 @@ nothing about the lighting anyone wanted. The exception is a light named in its 
 The controller flashing a room's `indicator` light is feedback, not lighting: the light keeps the
 value it had, and the flash is counted by what its colour means.
 
-The run also prints, per room, how often the controller's choice stood, next to the best that any
-rule knowing only the room and the time of day could have done, and which sensors saw the stays that
-happened with nobody home next to those that saw the rest.
+The run also prints, per room, which sensors saw the stays, how many arrivals were corrected, what
+occupants did later, and how often the controller changed the lighting by itself.
 
 Rooms are defined in a TOML file kept outside this repository:
 
 ```toml
 timezone = "Europe/London"
 controller_accounts = ["0123456789abcdef0123456789abcdef"]   # user ids the lighting controller acts through
+corrections_deliberate_from = "2026-06-01T00:00:00+01:00"    # the household corrects on purpose from here
 
 [context]                               # applies to every room
 time_of_day = "sensor.current_tod"
@@ -130,37 +158,46 @@ layout_changes = ["2026-01-15T00:00:00+00:00"]   # when the fixtures were rearra
 lights = ["light.kitchen_sink", "light.kitchen_table"]
 own_controls = ["light.kitchen_table"]  # its wall dimmer is a real choice, not a fallback
 stopped = "binary_sensor.kitchen_lighting_stopped"   # on while the controller leaves the room alone
+buttons = ["event.kitchen_switch_up", "event.kitchen_switch_down"]   # presses that ask the controller for something
 
 [rooms.kitchen.sensors]                 # the separate detectors behind the occupancy sensor
 motion = "binary_sensor.kitchen_pir"
 radar = "binary_sensor.kitchen_radar"
 
-[rooms.kitchen.context]
+[rooms.kitchen.activity]                # what the occupants are doing; a change is something they did
+tv = "media_player.kitchen_tv"
+
+[rooms.kitchen.context]                 # a person changing one of these in the app is an occupant action
 offset = "input_number.kitchen_offset"
 ```
 
 ## Replay (`lighting_replay`)
 
-Scores what a predictor would have chosen for each past arrival, replaying the visits in the order
-they happened. Every prediction is made from the room's earlier visits only, and visits in the first
-few days are learned from but not scored. Stays that began with nobody home or with the controller
-stopped are neither scored nor learned from.
+Scores what a predictor would have chosen for each past arrival, replaying the decisions in the order
+they happened. Every prediction is made from the room's earlier decisions only, and arrivals in the
+first few days are learned from but not scored.
 
 ```powershell
-.\.venv\Scripts\python.exe -m lighting_replay.replay --visits visits.parquet
+.\.venv\Scripts\python.exe -m lighting_replay.replay --decisions tables\decisions.parquet
 ```
 
-A prediction is right when it names both the level and the look the visit settled on. Two tables
-are printed: one over every scored arrival, and one over only the arrivals whose lighting was changed
-during the stay. Most arrivals are left as the controller lit them, so the first table mostly shows
-agreement with the controller; the second is where a predictor is really tested. Each table has a row
-per predictor and a column per room:
+A prediction is right when it names both the level and the look that turned out to be wanted. What
+is learned from is every decision at which the controller or an occupant set the lighting, or which
+an occupant then corrected; dimming on the way out and detections with nobody home are left out.
+Three tables are printed:
+
+- every scored arrival, which mostly shows agreement with the controller, because most arrivals are
+  left as it lit them;
+- the arrivals an occupant corrected, which is where a predictor is really tested;
+- the arrivals left alone for five minutes or more, long enough for someone to have objected.
+
+Each table has a row per predictor and a column per room:
 
 - `controller`: what the current controller applied, which includes the offset its users maintain
   by hand.
 - `clock only`: the most common outcome for the time-of-day slot.
-- `previous visit`: whatever the room settled on last time.
-- `model`: earlier visits vote, weighted by how much of their context matches, with no preference
+- `previous decision`: whatever was last wanted in the room.
+- `model`: earlier decisions vote, weighted by how much of their context matches, with no preference
   for recent ones.
 - `model without <group>`: the same with one group of inputs left out, which shows what that group
   adds. New inputs are added to a group in `predictors.py` and judged the same way.
