@@ -76,6 +76,9 @@ than the room's clear delay belong to the same stay. Each row holds:
 |---|---|
 | `room`, `layout` | the room, and which arrangement of its fixtures was in place |
 | `start`, `end`, `duration_s`, `local_hour`, `weekday` | when, in UTC and in the house's time zone |
+| `stopped` | whether the controller was leaving the room alone when the stay began, so nobody was met with a choice |
+| `nobody_home` | whether the stay began while the house was empty, so whatever the sensors saw was not a person |
+| `seen_by` | which of the room's named sensors detected something during the stay |
 | `entry_level`, `settled_level` | the level the current controller applied on arrival, and the level in effect for most of the stay |
 | `entry_look`, `settled_look`, `exit_look` | the lighting asked for shortly after arrival, for most of the stay, and at the end |
 | `look_changes`, `corrected` | how often the lighting changed, and whether what the stay mostly had differs from what it met |
@@ -98,7 +101,8 @@ The controller flashing a room's `indicator` light is feedback, not lighting: th
 value it had, and the flash is counted by what its colour means.
 
 The run also prints, per room, how often the controller's choice stood, next to the best that any
-rule knowing only the room and the time of day could have done.
+rule knowing only the room and the time of day could have done, and which sensors saw the stays that
+happened with nobody home next to those that saw the rest.
 
 Rooms are defined in a TOML file kept outside this repository:
 
@@ -112,6 +116,11 @@ time_of_day = "sensor.current_tod"
 [indications]                           # colour the controller flashes -> what it means
 limit = [255, 200, 0]
 
+[nobody_home]                           # how the household says it is leaving, and what shows a return
+after = { entity = "sensor.hall_button_action", states = ["hold"] }
+until = { entity = "binary_sensor.front_door", state = "on" }
+grace_seconds = 300                     # people are still on their way out
+
 [rooms.kitchen]
 occupancy = "binary_sensor.kitchen_motion"
 indicator = "light.kitchen_nightlight"
@@ -120,6 +129,11 @@ level_scenes = "scene.kitchen_level_{}"
 layout_changes = ["2026-01-15T00:00:00+00:00"]   # when the fixtures were rearranged
 lights = ["light.kitchen_sink", "light.kitchen_table"]
 own_controls = ["light.kitchen_table"]  # its wall dimmer is a real choice, not a fallback
+stopped = "binary_sensor.kitchen_lighting_stopped"   # on while the controller leaves the room alone
+
+[rooms.kitchen.sensors]                 # the separate detectors behind the occupancy sensor
+motion = "binary_sensor.kitchen_pir"
+radar = "binary_sensor.kitchen_radar"
 
 [rooms.kitchen.context]
 offset = "input_number.kitchen_offset"
@@ -129,7 +143,8 @@ offset = "input_number.kitchen_offset"
 
 Scores what a predictor would have chosen for each past arrival, replaying the visits in the order
 they happened. Every prediction is made from the room's earlier visits only, and visits in the first
-few days are learned from but not scored.
+few days are learned from but not scored. Stays that began with nobody home or with the controller
+stopped are neither scored nor learned from.
 
 ```powershell
 .\.venv\Scripts\python.exe -m lighting_replay.replay --visits visits.parquet

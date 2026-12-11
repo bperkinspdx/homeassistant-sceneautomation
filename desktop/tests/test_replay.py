@@ -21,6 +21,8 @@ def visit(hours: float, slot: str, settled: int, *, entry: int | None = 3, tv: s
         "settled_look": f"look{settled}",
         "context_time_of_day": slot,
         "context_tv": tv,
+        "nobody_home": False,
+        "stopped": False,
     }
 
 
@@ -95,3 +97,16 @@ def test_replay_can_score_only_the_visits_someone_changed():
     scores = replay(visits, {"clock only": clock}, dt.timedelta(days=1), lambda v: v["corrected"])
 
     assert scores == {"den": {"clock only": (0, 1)}}
+
+
+def test_detections_in_an_empty_house_and_arrivals_with_the_controller_stopped_teach_nothing():
+    visits = [
+        visit(0, "day", 3),
+        visit(25, "day", 7) | {"nobody_home": True},
+        visit(26, "day", 7) | {"stopped": True},
+        visit(30, "day", 3),
+    ]
+
+    scores = replay(visits, {"previous visit": previous}, dt.timedelta(days=1))
+
+    assert scores == {"den": {"previous visit": (1, 1)}}

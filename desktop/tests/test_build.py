@@ -36,6 +36,11 @@ time_of_day = "sensor.current_tod"
 [indications]
 limit = [255, 200, 0]
 
+[nobody_home]
+after = {{ entity = "sensor.hall_button", states = ["held", "single"] }}
+until = {{ entity = "binary_sensor.front_door", state = "on" }}
+grace_seconds = 300
+
 [rooms.den]
 indicator = "light.den_lamp"
 occupancy = "binary_sensor.den"
@@ -43,6 +48,10 @@ clear_delay_seconds = 60
 level_scenes = "scene.den_level_{{}}"
 layout_changes = ["2026-11-01T00:00:00+00:00"]
 lights = ["light.den_lamp", "switch.den_plug"]
+stopped = "binary_sensor.den_stopped"
+
+[rooms.den.sensors]
+radar = "binary_sensor.den_radar"
 
 [rooms.den.context]
 auto_mode = "input_boolean.den_auto"
@@ -74,6 +83,7 @@ def archive_with_one_visit(tmp_path) -> Archive:
         ("light.den_lamp", "off", at(2), b"\x12" * 16, None),
         ("switch.den_plug", "off", at(2), b"\x13" * 16, None),
         ("sensor.unrelated", "42", at(2), b"\x14" * 16, None),
+        ("binary_sensor.den_radar", "on", at(2, 59, 59), b"\x19" * 16, None),
         ("binary_sensor.den", "off", at(2, 30), b"\x18" * 16, None),
         ("binary_sensor.den", "on", at(3), b"\x15" * 16, None),
         ("scene.den_level_2", at(3, 0, 1).isoformat(), at(3, 0, 1), BY_SCENE, CONTROLLER),
@@ -152,6 +162,9 @@ def test_the_room_definition_file_describes_each_room(tmp_path):
     assert den.layout_at(at(3)) == 1
     assert "sensor.unrelated" not in den.entities()
     assert described.controller_accounts == {CONTROLLER}
+    assert (den.sensors, den.stopped) == ({"radar": "binary_sensor.den_radar"}, "binary_sensor.den_stopped")
+    assert described.nobody_home.grace == dt.timedelta(minutes=5)
+    assert {"sensor.hall_button", "binary_sensor.front_door", "binary_sensor.den_radar"} <= described.entities()
 
 
 def test_lighting_calls_are_indexed_by_the_context_they_ran_in(tmp_path):
@@ -214,6 +227,7 @@ def test_the_visits_table_holds_local_time_context_and_causes(tmp_path):
     assert row["room"] == "den"
     assert (row["local_hour"], row["weekday"]) == (22.0, 0)
     assert row["duration_s"] == 1800
+    assert (row["stopped"], row["nobody_home"], row["seen_by"]) == (False, False, "radar")
     assert row["context_time_of_day"] == "evening"
     assert row["corrected"] is True
     assert (row["changes_by_person"], row["changes_by_device"], row["changes_by_automation"]) == (1, 1, 0)
@@ -229,6 +243,8 @@ def test_the_report_scores_the_controllers_choices(tmp_path):
     assert "den: 1 visits, 1 with a controller choice" in text
     assert "by a person: 1, at its wall control: 0, at a fallback switch: 1" in text
     assert "indications: limit 1" in text
+    assert "controller stopped on arrival: 0, detections while nobody was home: 0" in text
+    assert "seen by: radar 1" in text
     assert "choice kept: 0%" in text
     assert "evening" in text
 

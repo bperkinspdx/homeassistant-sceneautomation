@@ -1,7 +1,7 @@
 import datetime as dt
 
-from lighting_data.rooms import Room
-from lighting_data.visits import Levels, Timeline, describe, occupied_spans
+from lighting_data.rooms import Departure, Room
+from lighting_data.visits import Levels, Timeline, describe, empty_house, occupied_spans
 
 MIDNIGHT = dt.datetime(2026, 12, 1, tzinfo=dt.UTC)
 FIVE_MINUTES = dt.timedelta(minutes=5)
@@ -16,7 +16,10 @@ ROOM = Room(
     context={"offset": "input_number.offset"},
     level_scenes="scene.kitchen_level_{}",
     layout_changes=(MIDNIGHT + dt.timedelta(hours=12),),
+    sensors={"motion": "binary_sensor.kitchen_motion", "radar": "binary_sensor.kitchen_radar"},
+    stopped="binary_sensor.kitchen_stopped",
 )
+LEAVING = Departure("sensor.hall_button", frozenset({"held", "single"}), "binary_sensor.front_door", "on", dt.timedelta(minutes=5))
 
 
 def at(minutes: float) -> dt.datetime:
@@ -217,3 +220,46 @@ def test_the_first_value_known_stands_in_until_something_is_asked():
     timeline.add("light.sink", at(5), "off", "device")
 
     assert timeline.asked("light.sink", at(6)) == "on"
+
+
+def test_a_visit_names_the_sensors_that_saw_it():
+    timeline = Timeline()
+    timeline.add("binary_sensor.kitchen_motion", at(0), "off")
+    timeline.add("binary_sensor.kitchen_radar", at(0), "off")
+    timeline.add("binary_sensor.kitchen_radar", at(55), "on")
+    timeline.add("binary_sensor.kitchen_motion", at(70), "on")
+    timeline.add("binary_sensor.kitchen_motion", at(71), "off")
+    timeline.add("binary_sensor.kitchen_radar", at(100), "off")
+
+    assert visit(timeline, at(60), at(90)).seen_by == ("motion", "radar")
+    assert visit(timeline, at(75), at(90)).seen_by == ("radar",)
+    assert visit(timeline, at(110), at(120)).seen_by == ()
+
+
+def test_a_visit_knows_whether_the_controller_was_stopped_when_it_began():
+    timeline = Timeline()
+    timeline.add("binary_sensor.kitchen_stopped", at(0), "off")
+    timeline.add("binary_sensor.kitchen_stopped", at(50), "on")
+
+    assert not visit(timeline, at(10), at(20)).stopped
+    assert visit(timeline, at(60), at(90)).stopped
+
+
+def test_nobody_is_home_from_the_leaving_signal_until_the_door_next_opens():
+    timeline = Timeline()
+    timeline.add("sensor.hall_button", at(0), "")
+    timeline.add("binary_sensor.front_door", at(0), "off")
+    timeline.add("binary_sensor.front_door", at(99), "on")
+    timeline.add("sensor.hall_button", at(100), "held")
+    timeline.add("sensor.hall_button", at(101), "")
+    timeline.add("binary_sensor.front_door", at(102), "off")
+    timeline.add("binary_sensor.front_door", at(103), "on")
+    timeline.add("binary_sensor.front_door", at(104), "off")
+    timeline.add("binary_sensor.front_door", at(300), "on")
+    timeline.add("sensor.hall_button", at(400), "single")
+
+    first, second = empty_house(timeline, LEAVING)
+
+    assert first == (at(105), at(300))
+    assert second[0] == at(405) and second[1].year == dt.MAXYEAR
+    assert empty_house(timeline, None) == []

@@ -44,12 +44,16 @@ def replay(
     Every prediction is made from the room's earlier visits only, so nothing is scored on data it
     learned from. Visits during the warm-up are learned from but not scored, and only visits where
     the current controller chose a level are scored, so every predictor answers the same questions.
+    A detection while nobody was home is not a person, and someone walking into a room whose
+    controller is stopped is not met with a choice, so neither is scored or learned from.
     """
     ordered = sorted(visits, key=lambda visit: visit["start"])
     scoring_starts = ordered[0]["start"] + warm_up if ordered else None
     earlier: dict[tuple, list[Visit]] = defaultdict(list)
     scores: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for visit in ordered:
+        if visit["nobody_home"] or visit["stopped"]:
+            continue
         seen = earlier[(visit["room"], visit["layout"])]
         if visit["entry_level"] is not None and visit["start"] >= scoring_starts and counts(visit):
             for name, predict in candidates.items():

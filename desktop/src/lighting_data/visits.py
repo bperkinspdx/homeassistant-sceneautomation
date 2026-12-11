@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .rooms import House, Room
+from .rooms import Departure, House, Room
 from .sun import position
 
 # Lights take a moment to follow the controller once someone walks in; the look a visit "met" is
@@ -66,6 +66,12 @@ class Timeline:
             if values[position] is not None and causes[position] not in _NOT_ASKED:
                 return values[position]
         return next((value for value in values[:known] if value is not None), None)
+
+    def was(self, entity: str, value: str, after: dt.datetime, until: dt.datetime) -> bool:
+        """Whether the entity had the value at any moment from `after` to `until`."""
+        times = self._times[entity]
+        held_at_start = max(bisect.bisect_right(times, after) - 1, 0)
+        return value in self._values[entity][held_at_start : bisect.bisect_right(times, until)]
 
     def changes(self, entity: str) -> list[tuple[dt.datetime, str | None]]:
         return list(zip(self._times[entity], self._values[entity], strict=True))
@@ -130,6 +136,9 @@ class Visit:
     start: dt.datetime
     end: dt.datetime
     context: dict[str, str | None]
+    stopped: bool
+    nobody_home: bool
+    seen_by: tuple[str, ...]
     entry_level: int | None
     settled_level: int | None
     entry_look: str
@@ -174,6 +183,20 @@ def occupied_spans(
     return spans
 
 
+def empty_house(timeline: Timeline, departure: Departure | None) -> list[tuple[dt.datetime, dt.datetime]]:
+    """The spans in which nobody was home: whatever a sensor reported then was not a person."""
+    if departure is None:
+        return []
+    returns = [when for when, value in timeline.changes(departure.back) if value == departure.returned]
+    spans = []
+    for when, value in timeline.changes(departure.signal):
+        if value in departure.signalled:
+            empty_from = when + departure.grace
+            back = bisect.bisect_left(returns, empty_from)
+            spans.append((empty_from, returns[back] if back < len(returns) else dt.datetime.max.replace(tzinfo=dt.UTC)))
+    return spans
+
+
 def look(timeline: Timeline, room: Room, when: dt.datetime) -> str:
     """The lighting asked for in the room at a moment, as one comparable string."""
     return ";".join(f"{light}={timeline.asked(light, when) or _UNKNOWN}" for light in room.lights)
@@ -195,6 +218,7 @@ def describe(
     sun: tuple[float, float] | None,
     start: dt.datetime,
     end: dt.datetime,
+    nobody_home: bool = False,
 ) -> Visit:
     met = min(start + SETTLE, end)
     look_moments = [met, *timeline.change_times(room.lights, met, end)]
@@ -206,6 +230,9 @@ def describe(
         start=start,
         end=end,
         context={name: timeline.at(entity, start) for name, entity in room.context.items()},
+        stopped=room.stopped is not None and timeline.at(room.stopped, start) == "on",
+        nobody_home=nobody_home,
+        seen_by=tuple(sorted(name for name, sensor in room.sensors.items() if timeline.was(sensor, "on", start, end))),
         entry_level=levels.chosen_between(start - _SCENE_LEAD, met),
         settled_level=_longest_held([levels.at(moment) for moment in level_moments], level_moments, end),
         entry_look=looks[0],
@@ -222,6 +249,7 @@ def visits(
     house: House, timeline: Timeline, indications: dict[str, list[tuple[dt.datetime, str]]]
 ) -> Iterator[Visit]:
     """Every visit to every room. `indications` holds, per room, when the controller signalled what."""
+    empty = empty_house(timeline, house.nobody_home)
     for room in house.rooms:
         levels = Levels.of(timeline, room)
         for start, end in occupied_spans(timeline.changes(room.occupancy), room.clear_delay):
@@ -229,4 +257,5 @@ def visits(
             if start == timeline.begins:
                 continue
             sun = position(start, *house.location) if house.location else None
-            yield describe(timeline, room, levels, indications.get(room.name, []), sun, start, end)
+            nobody_home = any(left <= start < back for left, back in empty)
+            yield describe(timeline, room, levels, indications.get(room.name, []), sun, start, end, nobody_home)

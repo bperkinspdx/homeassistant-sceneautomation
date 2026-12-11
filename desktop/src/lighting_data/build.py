@@ -254,6 +254,9 @@ def to_table(house: House, found: list[Visit]) -> pa.Table:
         "start": pa.array([v.start for v in found], pa.timestamp("us", tz="UTC")),
         "end": pa.array([v.end for v in found], pa.timestamp("us", tz="UTC")),
         "duration_s": pa.array([(v.end - v.start).total_seconds() for v in found], pa.float64()),
+        "stopped": pa.array([v.stopped for v in found], pa.bool_()),
+        "nobody_home": pa.array([v.nobody_home for v in found], pa.bool_()),
+        "seen_by": pa.array(["+".join(v.seen_by) for v in found], pa.string()),
         "local_hour": pa.array([t.hour + t.minute / 60 for t in local], pa.float64()),
         "weekday": pa.array([t.weekday() for t in local], pa.int8()),
         "entry_level": pa.array([v.entry_level for v in found], pa.int8()),
@@ -290,6 +293,15 @@ def report(found: list[Visit]) -> str:
         acted = [v for v in all_visits if v.entry_level is not None]
         touched = {made_by: sum(bool(v.changes_by.get(made_by)) for v in all_visits) for made_by in ("person", "wall", "device")}
         lines.append(f"{room}: {len(all_visits)} visits, {len(acted)} with a controller choice")
+        empty = [v for v in all_visits if v.nobody_home]
+        lines.append(
+            f"   controller stopped on arrival: {sum(v.stopped for v in all_visits)}, "
+            f"detections while nobody was home: {len(empty)}"
+        )
+        for title, group in (("seen by", [v for v in all_visits if not v.nobody_home]), ("seen by, nobody home", empty)):
+            seen = Counter("+".join(v.seen_by) or "no sensor named" for v in group)
+            if any(v.seen_by for v in group):
+                lines.append(f"   {title}: " + ", ".join(f"{names} {count}" for names, count in seen.most_common()))
         lines.append(
             f"   visits with a light changed through Home Assistant by a person: {touched['person']}, "
             f"at its wall control: {touched['wall']}, at a fallback switch: {touched['device']}"

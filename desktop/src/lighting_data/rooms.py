@@ -22,6 +22,8 @@ class Room:
     context: dict[str, str]
     level_scenes: str | None
     layout_changes: tuple[dt.datetime, ...]
+    sensors: dict[str, str]
+    stopped: str | None
 
     def scene_levels(self) -> dict[str, int]:
         """Scene entity id to level number, for the scenes the current controller steps through."""
@@ -34,7 +36,19 @@ class Room:
         return sum(change <= when for change in self.layout_changes)
 
     def entities(self) -> set[str]:
-        return {self.occupancy, *self.lights, *self.context.values(), *self.scene_levels()}
+        found = {self.occupancy, *self.lights, *self.context.values(), *self.scene_levels(), *self.sensors.values()}
+        return found | ({self.stopped} if self.stopped else set())
+
+
+@dataclass(frozen=True)
+class Departure:
+    """How the household says it is leaving the house empty, and what shows that someone is back."""
+
+    signal: str
+    signalled: frozenset[str]
+    back: str
+    returned: str
+    grace: dt.timedelta
 
 
 @dataclass(frozen=True)
@@ -44,6 +58,7 @@ class House:
     controller_accounts: frozenset[str]
     indications: dict[tuple[int, ...], str]
     location: tuple[float, float] | None
+    nobody_home: Departure | None
 
     def lights(self) -> set[str]:
         return {light for room in self.rooms for light in room.lights}
@@ -52,7 +67,8 @@ class House:
         return set().union(*(room.own_controls for room in self.rooms))
 
     def entities(self) -> set[str]:
-        return set().union(*(room.entities() for room in self.rooms))
+        found = set().union(*(room.entities() for room in self.rooms))
+        return found | ({self.nobody_home.signal, self.nobody_home.back} if self.nobody_home else set())
 
 
 def load(path: Path) -> House:
@@ -64,6 +80,12 @@ def load(path: Path) -> House:
     treated as a fallback that says nothing about what was wanted. A room's `indicator` is the light
     the controller flashes to give feedback, and the top-level `indications` table names what each
     flashed colour means. With `latitude` and `longitude`, each visit also records where the sun was.
+
+    A room's `sensors` name the separate detectors in it, so a visit can record which of them saw
+    it; `stopped` is the entity that is on while the controller leaves the room alone. The top-level
+    `nobody_home` table gives the entity states with which the household signals that it is leaving
+    (`after`), the one that shows someone is back (`until`), and `grace_seconds` during which
+    people are still on their way out.
     """
     with path.open("rb") as file:
         raw = tomllib.load(file)
@@ -79,13 +101,24 @@ def load(path: Path) -> House:
             context={**shared, **spec.get("context", {})},
             level_scenes=spec.get("level_scenes"),
             layout_changes=tuple(sorted(dt.datetime.fromisoformat(text) for text in spec.get("layout_changes", []))),
+            sensors=dict(spec.get("sensors", {})),
+            stopped=spec.get("stopped"),
         )
         for name, spec in raw["rooms"].items()
     )
+    leaving = raw.get("nobody_home")
     return House(
         timezone=ZoneInfo(raw["timezone"]),
         rooms=rooms,
         controller_accounts=frozenset(raw.get("controller_accounts", [])),
         indications={tuple(colour): meaning for meaning, colour in raw.get("indications", {}).items()},
         location=(raw["latitude"], raw["longitude"]) if "latitude" in raw else None,
+        nobody_home=leaving
+        and Departure(
+            signal=leaving["after"]["entity"],
+            signalled=frozenset(leaving["after"]["states"]),
+            back=leaving["until"]["entity"],
+            returned=leaving["until"]["state"],
+            grace=dt.timedelta(seconds=leaving["grace_seconds"]),
+        ),
     )
