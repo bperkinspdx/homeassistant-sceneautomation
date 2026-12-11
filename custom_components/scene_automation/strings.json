@@ -1,0 +1,19 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "data": {
+          "rooms_file": "Room definitions",
+          "policy_file": "Policy"
+        },
+        "data_description": {
+          "rooms_file": "TOML file that defines the rooms, relative to the configuration directory.",
+          "policy_file": "JSON file with each room's looks and its choice on arrival, relative to the configuration directory."
+        }
+      }
+    },
+    "error": {
+      "cannot_read": "One of the files is missing or is not in the expected form."
+    }
+  }
+}

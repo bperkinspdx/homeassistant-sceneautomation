@@ -20,3 +20,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The integration's modules that do not need Home Assistant are tested from here too.
+pythonpath = [".."]

@@ -1,11 +1,14 @@
 {
-    "domain": "scene_automation",
-    "name": "Scene Automation",
-    "version": "0.1",
-    "documentation": "https://github.com/bperkinspdx/homeassistant-sceneautomation/blob/main/README.md",
-    "requirements": [],
-    "dependencies": [],
-    "codeowners": ["@bperkinspdx"],
-    "config_flow": true
-  }
-  
+  "domain": "scene_automation",
+  "name": "Scene Automation",
+  "codeowners": ["@bperkinspdx"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/bperkinspdx/homeassistant-sceneautomation/blob/main/README.md",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/bperkinspdx/homeassistant-sceneautomation/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.2.0"
+}
