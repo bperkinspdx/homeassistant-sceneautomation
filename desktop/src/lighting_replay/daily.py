@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import traceback
 from pathlib import Path
 
 from ha_history.store import Archive
@@ -42,7 +43,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rooms", type=Path, required=True, help="TOML file that defines the rooms")
     parser.add_argument("--out", type=Path, required=True, help="directory for the tables, the policy and the reports")
     args = parser.parse_args(argv)
-    print(f"report written to {run(args.archive, args.rooms, args.out)}")
+    failure = args.out / "reports" / "failure.txt"
+    try:
+        report = run(args.archive, args.rooms, args.out)
+    except Exception:
+        # A scheduled run has no console, so what went wrong is left where the reports are.
+        failure.parent.mkdir(parents=True, exist_ok=True)
+        failure.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
+    failure.unlink(missing_ok=True)
+    print(f"report written to {report}")
     return 0
 
 
