@@ -55,6 +55,52 @@ from read_parquet('F:/ha-history/states/*/*.parquet', hive_partitioning = true)
 where date = '2026-12-01' and entity_id = 'light.kitchen_sink_lights';
 ```
 
+## Visits (`lighting_data`)
+
+Rebuilds, from the archive, every stay in a room and the lighting it met, kept and left. This is the
+table a lighting model is trained and scored on.
+
+```powershell
+.\.venv\Scripts\python.exe -m lighting_data.build --archive F:\ha-history --rooms rooms.toml --out visits.parquet
+```
+
+A stay starts when a room's occupancy sensor turns on and ends when it turns off; absences shorter
+than the room's clear delay belong to the same stay. Each row holds:
+
+| Column | Meaning |
+|---|---|
+| `room`, `layout` | the room, and which arrangement of its fixtures was in place |
+| `start`, `end`, `duration_s`, `local_hour`, `weekday` | when, in UTC and in the house's time zone |
+| `entry_level`, `settled_level` | the level the current controller applied on arrival, and the level in effect for most of the stay |
+| `entry_look`, `settled_look`, `exit_look` | which lights were on shortly after arrival, for most of the stay, and at the end |
+| `look_changes`, `corrected` | how often the lighting changed, and whether what the stay mostly had differs from what it met |
+| `context_*` | the state on arrival of each context entity the room definition names |
+
+The recorder stores only whether a light is on, not its brightness or colour, so a look is an on/off
+pattern and a brightness change is visible only as a change of level.
+
+The run also prints, per room, how often the controller's choice stood, next to the best that any
+rule knowing only the room and the time of day could have done.
+
+Rooms are defined in a TOML file kept outside this repository:
+
+```toml
+timezone = "Europe/London"
+
+[context]                               # applies to every room
+time_of_day = "sensor.current_tod"
+
+[rooms.kitchen]
+occupancy = "binary_sensor.kitchen_motion"
+clear_delay_seconds = 300
+level_scenes = "scene.kitchen_level_{}"
+layout_changes = ["2026-01-15T00:00:00+00:00"]   # when the fixtures were rearranged
+lights = ["light.kitchen_sink", "light.kitchen_table"]
+
+[rooms.kitchen.context]
+offset = "input_number.kitchen_offset"
+```
+
 ### Tests
 
 ```powershell
