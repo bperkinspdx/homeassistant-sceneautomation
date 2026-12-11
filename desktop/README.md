@@ -222,6 +222,28 @@ Each table has a row per predictor and a column per room:
 - `model without <group>`: the same with one group of inputs left out, which shows what that group
   adds. New inputs are added to a group in `predictors.py` and judged the same way.
 
+## Looks and policy (`lighting_replay.policy`)
+
+Derives, for each room, the looks its occupants turned out to want and a first lighting policy.
+
+```powershell
+.\.venv\Scripts\python.exe -m lighting_replay.policy --decisions tables\decisions.parquet --rooms rooms.toml --out policy.json
+```
+
+A room's looks are ordered from darkest to brightest, so "brighter" and "dimmer" each have a next
+step and the ladder has as many rungs as the household really uses. A look is kept when it was
+wanted at least three times or stood for an hour; anything rarer was a passing arrangement. Having
+everything off is always kept. Only decisions in the room's present layout count, and a light that
+was out of reach for the whole history is left out of the looks.
+
+The policy names, for each time-of-day slot, the look most often wanted on arrival. It is the same
+rule the replay scores as `clock only`, written down in the form a controller can load:
+
+```json
+{"rooms": {"kitchen": {"layout": 0, "looks": [{"lights": {"light.kitchen_sink": "off"}, "brightness": 0.0, "wanted": 4, "stood_hours": 1.5}],
+                       "arrival": {"evening": 0}}}}
+```
+
 ### Tests
 
 ```powershell
