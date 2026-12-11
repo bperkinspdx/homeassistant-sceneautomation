@@ -135,9 +135,10 @@ to ground truth the tables have. Two kinds of question are read:
 
 Not answering is recorded like any other outcome.
 
-A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores only whether a light
-is on, but it logs every service call with its parameters, so a light's brightness is taken from the
-call that set it.
+A look lists each light as `off`, `on`, `on@<brightness>` or `on@<brightness>/<colour>`, where the
+colour is a colour temperature such as `2700K` or a colour such as `hs41,100`. The recorder stores
+only whether a light is on, but it logs every service call with its parameters, so a light's
+brightness and colour are taken from the calls that set them.
 
 A look is what was asked for, not necessarily what the bulbs did. A light that reports a state by
 itself, as when it comes back after dropping out, or that is switched at its own device, keeps the

@@ -89,3 +89,11 @@ def test_the_policy_covers_each_rooms_present_layout_only():
     text = report(policy)
     assert "den (layout 1): 2 looks from 3 decisions" in text
     assert "1: lamp" in text and "on arrival in: day" in text
+
+
+def test_a_looks_brightness_ignores_its_colour():
+    (off, warm), _ = ladder([decision("light.lamp=on@128/2202K;light.table=off")] * 3)
+
+    assert round(warm.brightness, 2) == 0.5
+    (off, plain), _ = ladder([decision("light.lamp=on/2700K;light.table=off")] * 3)
+    assert plain.brightness == 1.0

@@ -9,6 +9,7 @@ from ha_history.store import Archive
 from lighting_data.build import (
     Call,
     _standing_values,
+    _tone,
     cause,
     decisions_table,
     read_calls,
@@ -102,7 +103,7 @@ def archive_with_one_visit(tmp_path) -> Archive:
     ]
     calls = [
         (1, BY_SCENE, at(3, 0, 1), CONTROLLER, {"domain": "scene", "service": "turn_on", "service_data": {"entity_id": "scene.den_level_2"}}),
-        (2, BY_SCENE, at(3, 0, 1), CONTROLLER, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.den_lamp", "brightness": 64}}),
+        (2, BY_SCENE, at(3, 0, 1), CONTROLLER, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.den_lamp", "brightness": 64, "color_temp_kelvin": 2700}}),
         (3, BY_HAND, at(3, 10), PERSON, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": ["light.den_lamp"], "brightness_pct": 50}}),
         (5, BY_FLASH, at(3, 12), CONTROLLER, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.den_lamp", "rgb_color": [255, 200, 0], "brightness_pct": 100}}),
         (6, BY_FLASH, at(3, 12, 1), CONTROLLER, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.den_lamp", "rgb_color": [255, 200, 0], "brightness_pct": 100}}),
@@ -188,7 +189,7 @@ def test_lighting_calls_are_indexed_by_the_context_they_ran_in(tmp_path):
         128,
         PERSON,
     )
-    assert [(call.domain, call.brightness) for call in calls[BY_SCENE]] == [("scene", None), ("light", 64)]
+    assert [(call.domain, call.brightness, call.tone) for call in calls[BY_SCENE]] == [("scene", None, None), ("light", 64, "2700K")]
     assert {call.colour for call in calls[BY_FLASH]} == {(255, 200, 0)}
 
 
@@ -196,8 +197,8 @@ def test_decisions_carry_the_brightness_each_call_asked_for(tmp_path):
     _, (visit,), (arrival, in_app, pressed) = rebuilt(tmp_path)
 
     assert (visit.start, visit.end) == (at(3), at(3, 30))
-    assert (arrival.look, arrival.level) == ("light.den_lamp=on@64;switch.den_plug=off", 2)
-    assert (in_app.kinds, in_app.look) == (("app",), "light.den_lamp=on@128;switch.den_plug=off")
+    assert (arrival.look, arrival.level) == ("light.den_lamp=on@64/2700K;switch.den_plug=off", 2)
+    assert (in_app.kinds, in_app.look) == (("app",), "light.den_lamp=on@128/2700K;switch.den_plug=off")
     assert visit.exit_look == in_app.look
     assert visit.context == {"time_of_day": "evening", "auto_mode": "on"}
 
@@ -224,9 +225,9 @@ def test_a_visit_counts_each_indication_once_however_often_it_flashed(tmp_path):
 
 def test_the_cause_of_a_change_follows_the_accounts_involved():
     controllers = frozenset({CONTROLLER})
-    by_controller = [Call("scene", frozenset(), None, None, CONTROLLER, at(3))]
-    by_person = [Call("light", frozenset(), None, None, PERSON, at(3))]
-    by_nobody = [Call("light", frozenset(), None, None, None, at(3))]
+    by_controller = [Call("scene", frozenset(), None, None, None, CONTROLLER, at(3))]
+    by_person = [Call("light", frozenset(), None, None, None, PERSON, at(3))]
+    by_nobody = [Call("light", frozenset(), None, None, None, None, at(3))]
 
     assert cause(by_controller, None, False, controllers) == "controller"
     assert cause(by_person, None, False, controllers) == "person"
@@ -327,3 +328,12 @@ def test_a_visit_records_where_the_sun_was_when_the_house_has_a_location(tmp_pat
 
     assert row["sun_elevation"] < -40
     assert arrival["sun_elevation"] == row["sun_elevation"]
+
+
+def test_a_calls_colour_becomes_a_short_tag():
+    assert _tone({"color_temp_kelvin": 2202.4}) == "2202K"
+    assert _tone({"color_temp": 370}) == "2703K"
+    assert _tone({"hs_color": [41.114, 100]}) == "hs41,100"
+    assert _tone({"xy_color": [0.5489, 0.4271]}) == "xy0.55,0.43"
+    assert _tone({"rgb_color": [255, 200, 0]}) == "rgb255,200,0"
+    assert _tone({"brightness": 64}) is None

@@ -49,6 +49,7 @@ class Call:
     entities: frozenset[str]
     brightness: int | None
     colour: tuple[int, ...] | None
+    tone: str | None
     account: str | None
     when: dt.datetime
 
@@ -61,8 +62,8 @@ def read_calls(archive: Path) -> dict[bytes, list[Call]]:
     """Every archived lighting service call, by the context id it shares with the changes it caused.
 
     The recorder keeps only whether a light is on, but it logs each call with its parameters, and a
-    scene is logged as one call per light. The brightness a light was given is therefore in the
-    call that changed it.
+    scene is logged as one call per light. The brightness and the colour a light was given are
+    therefore in the call that changed it.
     """
     events = _dataset(archive, "events").to_table(
         columns=["data_id", "context_id", "context_user_id", "time_fired"],
@@ -86,6 +87,7 @@ def read_calls(archive: Path) -> dict[bytes, list[Call]]:
                 entities=_targets(asked.get("entity_id")),
                 brightness=_brightness(asked),
                 colour=None if colour is None else tuple(colour),
+                tone=_tone(asked),
                 account=_hex(account),
                 when=when,
             )
@@ -136,6 +138,23 @@ def _brightness(asked: dict) -> int | None:
         return int(asked["brightness"])
     if asked.get("brightness_pct") is not None:
         return round(asked["brightness_pct"] * 255 / 100)
+    return None
+
+
+def _tone(asked: dict) -> str | None:
+    """The colour a call asked for, as a short tag: a colour temperature in kelvin, or the colour itself."""
+    if asked.get("color_temp_kelvin") is not None:
+        return f"{round(asked['color_temp_kelvin'])}K"
+    if asked.get("color_temp") is not None:
+        return f"{round(1_000_000 / asked['color_temp'])}K"
+    if asked.get("hs_color") is not None:
+        hue, saturation = asked["hs_color"]
+        return f"hs{round(hue)},{round(saturation)}"
+    if asked.get("xy_color") is not None:
+        x, y = asked["xy_color"]
+        return f"xy{x:.2f},{y:.2f}"
+    if asked.get("rgb_color") is not None:
+        return "rgb" + ",".join(str(part) for part in asked["rgb_color"])
     return None
 
 
@@ -193,6 +212,7 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], s
     lights, own_controls, buttons = house.lights(), house.own_controls(), house.buttons()
     indicators = {room.indicator for room in house.rooms}
     brightness: dict[str, int] = {}
+    tone: dict[str, str] = {}
     changes: list[Change] = []
     for entity, state, when, context, account, parent in zip(
         *(rows[name].to_pylist() for name in rows.column_names), strict=True
@@ -208,12 +228,14 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], s
             if entity in indicators and _is_indication(made, house.controller_accounts):
                 made_by = "indication"
             elif value == "on":
-                asked = [call.brightness for call in made if entity in call.entities and call.brightness is not None]
-                if asked:
-                    brightness[entity] = asked[-1]
-                # A light switched on without a stated brightness returns to the one it had.
-                if entity in brightness:
-                    value = f"on@{brightness[entity]}"
+                for call in made:
+                    if entity in call.entities and call.brightness is not None:
+                        brightness[entity] = call.brightness
+                    if entity in call.entities and call.tone is not None:
+                        tone[entity] = call.tone
+                # A light switched on without a stated brightness or colour returns to the one it had.
+                value += f"@{brightness[entity]}" if entity in brightness else ""
+                value += f"/{tone[entity]}" if entity in tone else ""
         changes.append((entity, when, value, made_by))
 
     timeline = Timeline()

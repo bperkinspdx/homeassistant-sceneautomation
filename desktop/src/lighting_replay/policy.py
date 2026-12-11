@@ -52,7 +52,7 @@ class Look:
 def _level(value: str) -> float:
     if value == "off":
         return 0.0
-    _, _, brightness = value.partition("@")
+    brightness = value.partition("/")[0].partition("@")[2]
     return int(brightness) / _FULL if brightness else 1.0
 
 
