@@ -1,10 +1,13 @@
 import datetime as dt
+import http.server
+import json
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from ha_history.archive import IncompleteDay, archive_pending
+from ha_history.archive import IncompleteDay, archive_pending, report_progress
 from ha_history.recorder import table_from_rows
 from ha_history.store import Archive
 
@@ -74,3 +77,30 @@ def test_no_rows_still_give_the_full_schema():
     schema = pa.schema([("state_id", pa.int64()), ("entity_id", pa.string())])
 
     assert table_from_rows(schema, []).equals(schema.empty_table())
+
+
+def test_progress_is_reported_as_a_date_on_a_home_assistant_entity():
+    received = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            received["path"] = self.path
+            received["authorization"] = self.headers["Authorization"]
+            received["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.handle_request, daemon=True).start()
+
+    report_progress(f"http://127.0.0.1:{server.server_port}/", "secret", "input_datetime.last_day", dt.date(2026, 12, 3))
+    server.server_close()
+
+    assert received == {
+        "path": "/api/services/input_datetime/set_datetime",
+        "authorization": "Bearer secret",
+        "body": {"entity_id": "input_datetime.last_day", "date": "2026-12-03"},
+    }
