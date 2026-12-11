@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 import datetime as dt
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -18,6 +18,14 @@ _SCENE_LEAD = dt.timedelta(seconds=5)
 
 _UNKNOWN = "?"
 
+# Who changed a light: the lighting controller, a person acting through Home Assistant, another
+# automation, a person at a wall control the room is meant to be used with, or someone at a device's
+# own switch.
+CAUSES = ("controller", "person", "automation", "wall", "device")
+# Neither a device's own switch, which is a fallback for when the rest is not working, nor the
+# controller flashing a light as feedback says anything about the lighting anyone wanted.
+_NOT_ASKED = ("device", "indication")
+
 
 class Timeline:
     """Every recorded change of a set of entities, answering what each one was at a given moment."""
@@ -25,18 +33,32 @@ class Timeline:
     def __init__(self) -> None:
         self._times: dict[str, list[dt.datetime]] = defaultdict(list)
         self._values: dict[str, list[str | None]] = defaultdict(list)
+        self._causes: dict[str, list[str | None]] = defaultdict(list)
+        self._decided: dict[str, list[bool]] = defaultdict(list)
 
-    def add(self, entity: str, when: dt.datetime, value: str | None) -> None:
-        """Record a change. Changes of one entity must be added in time order."""
+    def add(self, entity: str, when: dt.datetime, value: str | None, cause: str | None = None) -> None:
+        """Record a change and, if known, who made it. Changes of one entity must be added in time order."""
         values = self._values[entity]
         if values and values[-1] == value:
             return
+        # Dropping out or coming back is the entity becoming reachable, not someone changing it.
+        self._decided[entity].append(value is not None and bool(values) and values[-1] is not None)
         self._times[entity].append(when)
         values.append(value)
+        self._causes[entity].append(cause)
 
     def at(self, entity: str, when: dt.datetime) -> str | None:
         index = bisect.bisect_right(self._times[entity], when)
         return self._values[entity][index - 1] if index else None
+
+    def asked(self, entity: str, when: dt.datetime) -> str | None:
+        """What the entity was last meant to be, whatever was done at its own switch since."""
+        values, causes, decided = self._values[entity], self._causes[entity], self._decided[entity]
+        for position in range(bisect.bisect_right(self._times[entity], when) - 1, -1, -1):
+            not_asked = causes[position] in _NOT_ASKED and decided[position]
+            if values[position] is not None and not not_asked:
+                return values[position]
+        return None
 
     def changes(self, entity: str) -> list[tuple[dt.datetime, str | None]]:
         return list(zip(self._times[entity], self._values[entity], strict=True))
@@ -48,6 +70,19 @@ class Timeline:
             times = self._times[entity]
             moments.update(times[bisect.bisect_right(times, after) : bisect.bisect_right(times, until)])
         return sorted(moments)
+
+    def causes(self, entities: tuple[str, ...], after: dt.datetime, until: dt.datetime) -> Counter:
+        """How many changes of the entities in (after, until] each cause made."""
+        counts: Counter = Counter()
+        for entity in entities:
+            times = self._times[entity]
+            span = slice(bisect.bisect_right(times, after), bisect.bisect_right(times, until))
+            counts.update(
+                cause
+                for cause, decided in zip(self._causes[entity][span], self._decided[entity][span], strict=True)
+                if decided and cause in CAUSES
+            )
+        return counts
 
 
 @dataclass(frozen=True)
@@ -94,13 +129,15 @@ class Visit:
     settled_look: str
     exit_look: str
     look_changes: int
+    changes_by: dict[str, int]
+    indications: dict[str, int]
 
     @property
     def corrected(self) -> bool:
         """Whether the lighting the visit mostly had differs from the lighting it met.
 
-        Recorded history holds only whether each light is on, so a change of brightness shows up as a
-        change of level rather than of look.
+        A level change counts even when the look is the same, because a look only carries the
+        brightness that some recorded call asked for.
         """
         level_changed = self.entry_level is not None and self.settled_level != self.entry_level
         return self.settled_look != self.entry_look or level_changed
@@ -130,8 +167,8 @@ def occupied_spans(
 
 
 def look(timeline: Timeline, room: Room, when: dt.datetime) -> str:
-    """The room's lighting at a moment, as one comparable string."""
-    return ";".join(f"{light}={timeline.at(light, when) or _UNKNOWN}" for light in room.lights)
+    """The lighting asked for in the room at a moment, as one comparable string."""
+    return ";".join(f"{light}={timeline.asked(light, when) or _UNKNOWN}" for light in room.lights)
 
 
 def _longest_held(values: list, moments: list[dt.datetime], end: dt.datetime):
@@ -142,7 +179,14 @@ def _longest_held(values: list, moments: list[dt.datetime], end: dt.datetime):
     return max(held, key=held.__getitem__)
 
 
-def describe(timeline: Timeline, room: Room, levels: Levels, start: dt.datetime, end: dt.datetime) -> Visit:
+def describe(
+    timeline: Timeline,
+    room: Room,
+    levels: Levels,
+    indications: list[tuple[dt.datetime, str]],
+    start: dt.datetime,
+    end: dt.datetime,
+) -> Visit:
     met = min(start + SETTLE, end)
     look_moments = [met, *timeline.change_times(room.lights, met, end)]
     looks = [look(timeline, room, moment) for moment in look_moments]
@@ -159,11 +203,16 @@ def describe(timeline: Timeline, room: Room, levels: Levels, start: dt.datetime,
         settled_look=_longest_held(looks, look_moments, end),
         exit_look=look(timeline, room, end),
         look_changes=sum(before != after for before, after in zip(looks, looks[1:], strict=False)),
+        changes_by=dict(timeline.causes(room.lights, start - _SCENE_LEAD, end)),
+        indications=dict(Counter(meaning for when, meaning in indications if start - _SCENE_LEAD < when <= end)),
     )
 
 
-def visits(house: House, timeline: Timeline) -> Iterator[Visit]:
+def visits(
+    house: House, timeline: Timeline, indications: dict[str, list[tuple[dt.datetime, str]]]
+) -> Iterator[Visit]:
+    """Every visit to every room. `indications` holds, per room, when the controller signalled what."""
     for room in house.rooms:
         levels = Levels.of(timeline, room)
         for start, end in occupied_spans(timeline.changes(room.occupancy), room.clear_delay):
-            yield describe(timeline, room, levels, start, end)
+            yield describe(timeline, room, levels, indications.get(room.name, []), start, end)

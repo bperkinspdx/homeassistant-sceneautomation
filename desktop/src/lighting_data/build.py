@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
@@ -16,37 +18,185 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from .rooms import House, load
-from .visits import Timeline, Visit, visits
+from .visits import CAUSES, Timeline, Visit, visits
 
 _ABSENT = {"unavailable", "unknown"}
 # Entities settle within minutes of a Home Assistant start; a value that appears later is a change.
 _STARTUP = dt.timedelta(minutes=10)
+_LIGHTING_DOMAINS = {"light", "switch", "scene", "homeassistant"}
+# Flashes of one indication follow each other within a couple of seconds.
+_SAME_INDICATION = dt.timedelta(seconds=5)
+
+Change = tuple[str, dt.datetime, str | None, bool, str | None]
 
 
-def read_timeline(archive: Path, house: House) -> Timeline:
+@dataclass(frozen=True)
+class Call:
+    """One service call that can change a light."""
+
+    domain: str
+    entities: frozenset[str]
+    brightness: int | None
+    colour: tuple[int, ...] | None
+    account: str | None
+    when: dt.datetime
+
+
+def _dataset(archive: Path, table: str) -> ds.Dataset:
+    return ds.dataset(archive / table, format="parquet", partitioning="hive")
+
+
+def read_calls(archive: Path) -> dict[bytes, list[Call]]:
+    """Every archived lighting service call, by the context id it shares with the changes it caused.
+
+    The recorder keeps only whether a light is on, but it logs each call with its parameters, and a
+    scene is logged as one call per light. The brightness a light was given is therefore in the
+    call that changed it.
+    """
+    events = _dataset(archive, "events").to_table(
+        columns=["data_id", "context_id", "context_user_id", "time_fired"],
+        filter=pc.field("event_type") == "call_service",
+    )
+    payloads = _dataset(archive, "event_data").to_table(
+        columns=["data_id", "shared_data"], filter=pc.field("data_id").isin(pc.unique(events["data_id"]))
+    )
+    shared = dict(zip(payloads["data_id"].to_pylist(), payloads["shared_data"].to_pylist(), strict=True))
+    calls: dict[bytes, list[Call]] = defaultdict(list)
+    for data_id, context, account, when in zip(*(events[name].to_pylist() for name in events.column_names), strict=True):
+        # Call data too large for the recorder to store is absent.
+        call = json.loads(shared.get(data_id) or "{}")
+        if call.get("domain") not in _LIGHTING_DOMAINS:
+            continue
+        asked = call.get("service_data") or {}
+        colour = asked.get("rgb_color")
+        calls[context].append(
+            Call(
+                domain=call["domain"],
+                entities=_targets(asked.get("entity_id")),
+                brightness=_brightness(asked),
+                colour=None if colour is None else tuple(colour),
+                account=_hex(account),
+                when=when,
+            )
+        )
+    return calls
+
+
+def _is_indication(made: list[Call], controllers: frozenset[str]) -> bool:
+    """Whether the calls sharing a context are the controller flashing a light rather than lighting a room.
+
+    The controller lights a room only through scenes, so a light call of its own outside one is feedback.
+    """
+    return bool(made) and all(call.domain == "light" and call.account in controllers for call in made)
+
+
+def read_indications(house: House, calls: dict[bytes, list[Call]]) -> dict[str, list[tuple[dt.datetime, str]]]:
+    """When the controller signalled what in each room, one entry per indication however often it flashed."""
+    room_of = {room.indicator: room.name for room in house.rooms if room.indicator}
+    flashes: dict[str, list[tuple[dt.datetime, str]]] = defaultdict(list)
+    for made in calls.values():
+        if not _is_indication(made, house.controller_accounts):
+            continue
+        for call in made:
+            for entity in call.entities & room_of.keys():
+                if call.colour is not None:
+                    flashes[room_of[entity]].append((call.when, house.indications.get(call.colour, "other")))
+    found: dict[str, list[tuple[dt.datetime, str]]] = {}
+    for room, flashed in flashes.items():
+        kept: list[tuple[dt.datetime, str]] = []
+        latest: dict[str, dt.datetime] = {}
+        for when, meaning in sorted(flashed):
+            if meaning not in latest or when - latest[meaning] > _SAME_INDICATION:
+                kept.append((when, meaning))
+            latest[meaning] = when
+        found[room] = kept
+    return found
+
+
+def _targets(entity_id: str | list[str] | None) -> frozenset[str]:
+    if entity_id is None:
+        return frozenset()
+    return frozenset([entity_id] if isinstance(entity_id, str) else entity_id)
+
+
+def _brightness(asked: dict) -> int | None:
+    """The brightness a call asked for, on Home Assistant's 0-255 scale."""
+    if asked.get("brightness") is not None:
+        return int(asked["brightness"])
+    if asked.get("brightness_pct") is not None:
+        return round(asked["brightness_pct"] * 255 / 100)
+    return None
+
+
+def _hex(identifier: bytes | None) -> str | None:
+    return None if identifier is None else identifier.hex()
+
+
+def cause(calls: list[Call], account: str | None, has_parent: bool, controllers: frozenset[str]) -> str:
+    """Who made a change, from the calls that share its context and the account it ran under."""
+    accounts = {call.account for call in calls} | {account}
+    if accounts & controllers:
+        return "controller"
+    if accounts - {None}:
+        return "person"
+    if calls or has_parent:
+        return "automation"
+    return "device"
+
+
+def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]]) -> Timeline:
     """Load every archived change of the entities the rooms are made of."""
     rows = (
-        ds.dataset(archive / "states", format="parquet", partitioning="hive")
+        _dataset(archive, "states")
         .to_table(
-            columns=["entity_id", "state", "old_state_id", "last_updated"],
+            columns=[
+                "entity_id",
+                "state",
+                "old_state_id",
+                "last_updated",
+                "context_id",
+                "context_user_id",
+                "context_parent_id",
+            ],
             filter=pc.field("entity_id").isin(sorted(house.entities())),
         )
         .sort_by("last_updated")
     )
-    changes = [
-        (entity, when, None if state in _ABSENT else state, old_state_id is None)
-        for entity, state, old_state_id, when in zip(*(rows[name].to_pylist() for name in rows.column_names), strict=True)
-    ]
+    lights, own_controls = house.lights(), house.own_controls()
+    indicators = {room.indicator for room in house.rooms}
+    brightness: dict[str, int] = {}
+    changes: list[Change] = []
+    for entity, state, old_state_id, when, context, account, parent in zip(
+        *(rows[name].to_pylist() for name in rows.column_names), strict=True
+    ):
+        value = None if state in _ABSENT else state
+        made_by = None
+        if entity in lights:
+            made = calls.get(context, [])
+            made_by = cause(made, _hex(account), parent is not None, house.controller_accounts)
+            if made_by == "device" and entity in own_controls:
+                made_by = "wall"
+            if entity in indicators and _is_indication(made, house.controller_accounts):
+                made_by = "indication"
+            elif value == "on":
+                asked = [call.brightness for call in made if entity in call.entities and call.brightness is not None]
+                if asked:
+                    brightness[entity] = asked[-1]
+                # A light switched on without a stated brightness returns to the one it had.
+                if entity in brightness:
+                    value = f"on@{brightness[entity]}"
+        changes.append((entity, when, value, old_state_id is None, made_by))
+
     timeline = Timeline()
     if changes:
         for entity, value in _standing_values(changes).items():
             timeline.add(entity, changes[0][1], value)
-    for entity, when, value, _ in changes:
-        timeline.add(entity, when, value)
+    for entity, when, value, _, made_by in changes:
+        timeline.add(entity, when, value, made_by)
     return timeline
 
 
-def _standing_values(changes: list[tuple[str, dt.datetime, str | None, bool]]) -> dict[str, str]:
+def _standing_values(changes: list[Change]) -> dict[str, str]:
     """Values that already held when the archive begins.
 
     The recorder writes a row only when something changes, and links each row to the one before it
@@ -56,7 +206,7 @@ def _standing_values(changes: list[tuple[str, dt.datetime, str | None, bool]]) -
     """
     first_seen: dict[str, tuple[dt.datetime, bool]] = {}
     standing: dict[str, str] = {}
-    for entity, when, value, opens_run in changes:
+    for entity, when, value, opens_run, _ in changes:
         seen, opened_run = first_seen.setdefault(entity, (when, opens_run))
         if opened_run and value is not None and entity not in standing and when - seen <= _STARTUP:
             standing[entity] = value
@@ -82,6 +232,10 @@ def to_table(house: House, found: list[Visit]) -> pa.Table:
         "look_changes": pa.array([v.look_changes for v in found], pa.int32()),
         "corrected": pa.array([v.corrected for v in found], pa.bool_()),
     }
+    for made_by in CAUSES:
+        columns[f"changes_by_{made_by}"] = pa.array([v.changes_by.get(made_by, 0) for v in found], pa.int32())
+    for meaning in sorted({*house.indications.values(), *(m for v in found for m in v.indications)}):
+        columns[f"indications_{meaning}"] = pa.array([v.indications.get(meaning, 0) for v in found], pa.int32())
     for name in context:
         columns[f"context_{name}"] = pa.array([v.context.get(name) for v in found], pa.string())
     return pa.table(columns)
@@ -100,7 +254,15 @@ def report(found: list[Visit]) -> str:
         by_room[visit.room].append(visit)
     for room, all_visits in by_room.items():
         acted = [v for v in all_visits if v.entry_level is not None]
+        touched = {made_by: sum(bool(v.changes_by.get(made_by)) for v in all_visits) for made_by in ("person", "wall", "device")}
         lines.append(f"{room}: {len(all_visits)} visits, {len(acted)} with a controller choice")
+        lines.append(
+            f"   visits with a light changed through Home Assistant by a person: {touched['person']}, "
+            f"at its wall control: {touched['wall']}, at a fallback switch: {touched['device']}"
+        )
+        signalled = sum((Counter(v.indications) for v in all_visits), Counter())
+        if signalled:
+            lines.append("   indications: " + ", ".join(f"{meaning} {count}" for meaning, count in signalled.most_common()))
         if not acted:
             continue
         kept = sum(not v.corrected for v in acted)
@@ -128,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     house = load(args.rooms)
-    found = sorted(visits(house, read_timeline(args.archive, house)), key=lambda visit: visit.start)
+    calls = read_calls(args.archive)
+    timeline = read_timeline(args.archive, house, calls)
+    found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(to_table(house, found), args.out, compression="zstd")
     print(report(found))

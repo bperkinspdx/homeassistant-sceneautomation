@@ -11,6 +11,8 @@ ROOM = Room(
     occupancy="binary_sensor.kitchen",
     clear_delay=FIVE_MINUTES,
     lights=("light.sink", "light.table"),
+    own_controls=frozenset(),
+    indicator=None,
     context={"offset": "input_number.offset"},
     level_scenes="scene.kitchen_level_{}",
     layout_changes=(MIDNIGHT + dt.timedelta(hours=12),),
@@ -68,8 +70,8 @@ def kitchen_evening() -> Timeline:
     return timeline
 
 
-def visit(timeline: Timeline, start: dt.datetime, end: dt.datetime):
-    return describe(timeline, ROOM, Levels.of(timeline, ROOM), start, end)
+def visit(timeline: Timeline, start: dt.datetime, end: dt.datetime, indications=()):
+    return describe(timeline, ROOM, Levels.of(timeline, ROOM), list(indications), start, end)
 
 
 def test_a_visit_records_the_lighting_it_met_kept_and_left():
@@ -121,3 +123,78 @@ def test_a_visit_too_short_to_settle_keeps_the_look_it_met():
 
 def test_a_light_never_seen_shows_as_unknown():
     assert visit(Timeline(), at(0), at(10)).entry_look == "light.sink=?;light.table=?"
+
+
+def test_a_visit_counts_who_changed_its_lights():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.table", at(0), "off")
+    timeline.add("light.sink", at(60), "on", "controller")
+    timeline.add("light.table", at(61), "on", "person")
+    timeline.add("light.table", at(70), "off", "device")
+    timeline.add("light.sink", at(200), "off", "controller")
+
+    assert visit(timeline, at(60), at(90)).changes_by == {"controller": 1, "person": 1, "device": 1}
+
+
+def test_a_light_coming_back_online_is_not_a_change_someone_made():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "on")
+    timeline.add("light.sink", at(61), None, "device")
+    timeline.add("light.sink", at(62), "on", "device")
+    timeline.add("light.sink", at(63), "off", "device")
+
+    assert visit(timeline, at(60), at(90)).changes_by == {"device": 1}
+
+
+def test_switching_a_light_at_the_device_does_not_change_what_was_asked_for():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.table", at(0), "off")
+    timeline.add("light.sink", at(60), "on", "controller")
+    timeline.add("light.sink", at(62), "off", "device")
+    timeline.add("light.table", at(63), "on", "device")
+
+    found = visit(timeline, at(60), at(90))
+
+    assert found.settled_look == found.exit_look == "light.sink=on;light.table=off"
+    assert not found.corrected
+    assert found.changes_by == {"controller": 1, "device": 2}
+
+
+def test_a_light_set_again_after_dropping_out_takes_the_new_value():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.sink", at(10), "on@64", "controller")
+    timeline.add("light.sink", at(20), None)
+    timeline.add("light.sink", at(30), "on@254", "controller")
+
+    assert timeline.asked("light.sink", at(25)) == "on@64"
+    assert timeline.asked("light.sink", at(31)) == "on@254"
+
+
+def test_a_change_at_a_rooms_own_wall_control_is_what_was_asked_for():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.sink", at(60), "on", "controller")
+    timeline.add("light.sink", at(62), "off", "wall")
+
+    found = visit(timeline, at(60), at(90))
+
+    assert found.settled_look.startswith("light.sink=off")
+    assert found.corrected
+
+
+def test_the_controller_flashing_a_light_is_feedback_not_lighting():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.sink", at(60), "on@64", "controller")
+    timeline.add("light.sink", at(62), "on@255", "indication")
+    timeline.add("light.sink", at(63), "off", "indication")
+    signalled = [(at(30), "limit"), (at(62), "limit"), (at(120), "limit")]
+
+    found = visit(timeline, at(60), at(90), signalled)
+
+    assert found.settled_look.startswith("light.sink=on@64")
+    assert found.changes_by == {"controller": 1}
+    assert found.indications == {"limit": 1}

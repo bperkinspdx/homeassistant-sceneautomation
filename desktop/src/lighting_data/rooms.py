@@ -17,6 +17,8 @@ class Room:
     occupancy: str
     clear_delay: dt.timedelta
     lights: tuple[str, ...]
+    own_controls: frozenset[str]
+    indicator: str | None
     context: dict[str, str]
     level_scenes: str | None
     layout_changes: tuple[dt.datetime, ...]
@@ -39,13 +41,29 @@ class Room:
 class House:
     timezone: ZoneInfo
     rooms: tuple[Room, ...]
+    controller_accounts: frozenset[str]
+    indications: dict[tuple[int, ...], str]
+
+    def lights(self) -> set[str]:
+        return {light for room in self.rooms for light in room.lights}
+
+    def own_controls(self) -> set[str]:
+        return set().union(*(room.own_controls for room in self.rooms))
 
     def entities(self) -> set[str]:
         return set().union(*(room.entities() for room in self.rooms))
 
 
 def load(path: Path) -> House:
-    """Read room definitions from TOML. Context named at the top level applies to every room."""
+    """Read room definitions from TOML. Context named at the top level applies to every room.
+
+    `controller_accounts` lists the Home Assistant user ids the lighting controller acts through, so
+    its changes can be told apart from a person's. A room's `own_controls` are the lights whose own
+    wall control is how people are meant to set them; switching any other light at the device is
+    treated as a fallback that says nothing about what was wanted. A room's `indicator` is the light
+    the controller flashes to give feedback, and the top-level `indications` table names what each
+    flashed colour means.
+    """
     with path.open("rb") as file:
         raw = tomllib.load(file)
     shared = raw.get("context", {})
@@ -55,10 +73,17 @@ def load(path: Path) -> House:
             occupancy=spec["occupancy"],
             clear_delay=dt.timedelta(seconds=spec["clear_delay_seconds"]),
             lights=tuple(spec["lights"]),
+            own_controls=frozenset(spec.get("own_controls", [])),
+            indicator=spec.get("indicator"),
             context={**shared, **spec.get("context", {})},
             level_scenes=spec.get("level_scenes"),
             layout_changes=tuple(sorted(dt.datetime.fromisoformat(text) for text in spec.get("layout_changes", []))),
         )
         for name, spec in raw["rooms"].items()
     )
-    return House(timezone=ZoneInfo(raw["timezone"]), rooms=rooms)
+    return House(
+        timezone=ZoneInfo(raw["timezone"]),
+        rooms=rooms,
+        controller_accounts=frozenset(raw.get("controller_accounts", [])),
+        indications={tuple(colour): meaning for meaning, colour in raw.get("indications", {}).items()},
+    )

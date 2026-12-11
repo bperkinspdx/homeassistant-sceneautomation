@@ -72,12 +72,23 @@ than the room's clear delay belong to the same stay. Each row holds:
 | `room`, `layout` | the room, and which arrangement of its fixtures was in place |
 | `start`, `end`, `duration_s`, `local_hour`, `weekday` | when, in UTC and in the house's time zone |
 | `entry_level`, `settled_level` | the level the current controller applied on arrival, and the level in effect for most of the stay |
-| `entry_look`, `settled_look`, `exit_look` | which lights were on shortly after arrival, for most of the stay, and at the end |
+| `entry_look`, `settled_look`, `exit_look` | the lighting asked for shortly after arrival, for most of the stay, and at the end |
 | `look_changes`, `corrected` | how often the lighting changed, and whether what the stay mostly had differs from what it met |
+| `changes_by_*` | how many light changes during the stay were made by the controller, by a person through Home Assistant, by another automation, at a wall control, and at a device's own switch |
+| `indications_*` | how many times the controller flashed the room's indicator light during the stay, by meaning |
 | `context_*` | the state on arrival of each context entity the room definition names |
 
-The recorder stores only whether a light is on, not its brightness or colour, so a look is an on/off
-pattern and a brightness change is visible only as a change of level.
+A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores only whether a light
+is on, but it logs every service call with its parameters, so a light's brightness is taken from the
+call that set it.
+
+A look is what was asked for, not necessarily what the bulbs did. A light switched at its own device
+keeps the value it was last given some other way: those switches are a fallback, and using one says
+nothing about the lighting anyone wanted. The exception is a light named in its room's
+`own_controls`, whose wall control is how it is meant to be set.
+
+The controller flashing a room's `indicator` light is feedback, not lighting: the light keeps the
+value it had, and the flash is counted by what its colour means.
 
 The run also prints, per room, how often the controller's choice stood, next to the best that any
 rule knowing only the room and the time of day could have done.
@@ -86,16 +97,22 @@ Rooms are defined in a TOML file kept outside this repository:
 
 ```toml
 timezone = "Europe/London"
+controller_accounts = ["0123456789abcdef0123456789abcdef"]   # user ids the lighting controller acts through
 
 [context]                               # applies to every room
 time_of_day = "sensor.current_tod"
 
+[indications]                           # colour the controller flashes -> what it means
+limit = [255, 200, 0]
+
 [rooms.kitchen]
 occupancy = "binary_sensor.kitchen_motion"
+indicator = "light.kitchen_nightlight"
 clear_delay_seconds = 300
 level_scenes = "scene.kitchen_level_{}"
 layout_changes = ["2026-01-15T00:00:00+00:00"]   # when the fixtures were rearranged
 lights = ["light.kitchen_sink", "light.kitchen_table"]
+own_controls = ["light.kitchen_table"]  # its wall dimmer is a real choice, not a fallback
 
 [rooms.kitchen.context]
 offset = "input_number.kitchen_offset"
