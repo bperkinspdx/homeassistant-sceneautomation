@@ -87,3 +87,11 @@ def test_the_suns_height_and_side_become_inputs_when_known():
 
     assert (found["sun"], found["sun_side"]) == ("2", "east")
     assert "sun" not in inputs(visit(0, "morning", 3), None)
+
+
+def test_replay_can_score_only_the_visits_someone_changed():
+    visits = [visit(0, "day", 3), visit(30, "day", 3) | {"corrected": False}, visit(31, "day", 5) | {"corrected": True}]
+
+    scores = replay(visits, {"clock only": clock}, dt.timedelta(days=1), lambda v: v["corrected"])
+
+    assert scores == {"den": {"clock only": (0, 1)}}

@@ -88,8 +88,9 @@ A look lists each light as `off`, `on` or `on@<brightness>`. The recorder stores
 is on, but it logs every service call with its parameters, so a light's brightness is taken from the
 call that set it.
 
-A look is what was asked for, not necessarily what the bulbs did. A light switched at its own device
-keeps the value it was last given some other way: those switches are a fallback, and using one says
+A look is what was asked for, not necessarily what the bulbs did. A light that reports a state by
+itself, as when it comes back after dropping out, or that is switched at its own device, keeps the
+value it was last given some other way: those switches are a fallback, and using one says
 nothing about the lighting anyone wanted. The exception is a light named in its room's
 `own_controls`, whose wall control is how it is meant to be set.
 
@@ -134,8 +135,11 @@ few days are learned from but not scored.
 .\.venv\Scripts\python.exe -m lighting_replay.replay --visits visits.parquet
 ```
 
-A prediction is right when it names both the level and the look the visit settled on. The table has
-a row per predictor and a column per room:
+A prediction is right when it names both the level and the look the visit settled on. Two tables
+are printed: one over every scored arrival, and one over only the arrivals whose lighting was changed
+during the stay. Most arrivals are left as the controller lit them, so the first table mostly shows
+agreement with the controller; the second is where a predictor is really tested. Each table has a row
+per predictor and a column per room:
 
 - `controller`: what the current controller applied, which includes the offset its users maintain
   by hand.

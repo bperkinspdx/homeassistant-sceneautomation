@@ -198,3 +198,22 @@ def test_the_controller_flashing_a_light_is_feedback_not_lighting():
     assert found.settled_look.startswith("light.sink=on@64")
     assert found.changes_by == {"controller": 1}
     assert found.indications == {"limit": 1}
+
+
+def test_a_light_that_comes_back_reporting_off_was_not_asked_to_be_off():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "off")
+    timeline.add("light.sink", at(10), "on", "controller")
+    timeline.add("light.sink", at(20), None, "device")
+    timeline.add("light.sink", at(30), "off", "device")
+
+    assert timeline.at("light.sink", at(31)) == "off"
+    assert timeline.asked("light.sink", at(31)) == "on"
+
+
+def test_the_first_value_known_stands_in_until_something_is_asked():
+    timeline = Timeline()
+    timeline.add("light.sink", at(0), "on", "device")
+    timeline.add("light.sink", at(5), "off", "device")
+
+    assert timeline.asked("light.sink", at(6)) == "on"

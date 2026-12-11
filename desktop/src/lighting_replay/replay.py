@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -31,9 +32,14 @@ def predictors() -> dict[str, Predictor]:
 
 
 def replay(
-    visits: list[Visit], candidates: dict[str, Predictor], warm_up: dt.timedelta
+    visits: list[Visit],
+    candidates: dict[str, Predictor],
+    warm_up: dt.timedelta,
+    counts: Callable[[Visit], bool] = lambda visit: True,
 ) -> dict[str, dict[str, tuple[int, int]]]:
     """For each room and predictor, how many scored visits it got right out of how many.
+
+    `counts` narrows which visits are scored; every visit is still learned from.
 
     Every prediction is made from the room's earlier visits only, so nothing is scored on data it
     learned from. Visits during the warm-up are learned from but not scored, and only visits where
@@ -45,7 +51,7 @@ def replay(
     scores: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for visit in ordered:
         seen = earlier[(visit["room"], visit["layout"])]
-        if visit["entry_level"] is not None and visit["start"] >= scoring_starts:
+        if visit["entry_level"] is not None and visit["start"] >= scoring_starts and counts(visit):
             for name, predict in candidates.items():
                 tally = scores[visit["room"]][name]
                 tally[0] += predict(seen, visit) == label(visit)
@@ -75,8 +81,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     candidates = predictors()
-    scores = replay(pq.read_table(args.visits).to_pylist(), candidates, dt.timedelta(days=args.warm_up_days))
-    print(report(scores, list(candidates)))
+    visits = pq.read_table(args.visits).to_pylist()
+    warm_up = dt.timedelta(days=args.warm_up_days)
+    # Most arrivals are left as the controller lit them, so a score over all of them mostly measures
+    # agreement with the controller. The arrivals someone changed are where a predictor is tested.
+    for title, counts in (
+        ("All scored arrivals", lambda visit: True),
+        ("Arrivals whose lighting was changed during the stay", lambda visit: visit["corrected"]),
+    ):
+        scores = replay(visits, candidates, warm_up, counts)
+        print(f"{title}\n{report(scores, list(candidates))}\n")
     return 0
 
 

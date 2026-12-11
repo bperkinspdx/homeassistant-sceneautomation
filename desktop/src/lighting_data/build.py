@@ -25,10 +25,15 @@ _ABSENT = {"unavailable", "unknown"}
 # Entities settle within minutes of a Home Assistant start; a value that appears later is a change.
 _STARTUP = dt.timedelta(minutes=10)
 _LIGHTING_DOMAINS = {"light", "switch", "scene", "homeassistant"}
+_TWO_STATE = ("input_boolean.", "binary_sensor.")
+# Home Assistant rewrites every entity when it starts, from shortly before the start event until
+# everything has reconnected.
+_BEFORE_START = dt.timedelta(minutes=2)
 # Flashes of one indication follow each other within a couple of seconds.
 _SAME_INDICATION = dt.timedelta(seconds=5)
 
-Change = tuple[str, dt.datetime, str | None, bool, str | None]
+Change = tuple[str, dt.datetime, str | None, str | None]
+Window = tuple[dt.datetime, dt.datetime]
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,24 @@ def _hex(identifier: bytes | None) -> str | None:
     return None if identifier is None else identifier.hex()
 
 
+def read_starts(archive: Path) -> list[Window]:
+    """The spans in which Home Assistant was starting up, when rows are rewritten rather than changed."""
+    events = _dataset(archive, "events").to_table(
+        columns=["event_type", "time_fired"],
+        filter=pc.field("event_type").isin(["homeassistant_stop", "homeassistant_start"]),
+    ).sort_by("time_fired")
+    windows: list[Window] = []
+    stopped: dt.datetime | None = None
+    for kind, when in zip(events["event_type"].to_pylist(), events["time_fired"].to_pylist(), strict=True):
+        if kind == "homeassistant_stop":
+            stopped = when
+        else:
+            recent_stop = stopped if stopped is not None and when - stopped <= _STARTUP else None
+            windows.append((recent_stop or when - _BEFORE_START, when + _STARTUP))
+            stopped = None
+    return windows
+
+
 def cause(calls: list[Call], account: str | None, has_parent: bool, controllers: frozenset[str]) -> str:
     """Who made a change, from the calls that share its context and the account it ran under."""
     accounts = {call.account for call in calls} | {account}
@@ -145,7 +168,7 @@ def cause(calls: list[Call], account: str | None, has_parent: bool, controllers:
     return "device"
 
 
-def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]]) -> Timeline:
+def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]], starts: list[Window]) -> Timeline:
     """Load every archived change of the entities the rooms are made of."""
     rows = (
         _dataset(archive, "states")
@@ -153,7 +176,6 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]]) -
             columns=[
                 "entity_id",
                 "state",
-                "old_state_id",
                 "last_updated",
                 "context_id",
                 "context_user_id",
@@ -167,7 +189,7 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]]) -
     indicators = {room.indicator for room in house.rooms}
     brightness: dict[str, int] = {}
     changes: list[Change] = []
-    for entity, state, old_state_id, when, context, account, parent in zip(
+    for entity, state, when, context, account, parent in zip(
         *(rows[name].to_pylist() for name in rows.column_names), strict=True
     ):
         value = None if state in _ABSENT else state
@@ -186,31 +208,40 @@ def read_timeline(archive: Path, house: House, calls: dict[bytes, list[Call]]) -
                 # A light switched on without a stated brightness returns to the one it had.
                 if entity in brightness:
                     value = f"on@{brightness[entity]}"
-        changes.append((entity, when, value, old_state_id is None, made_by))
+        changes.append((entity, when, value, made_by))
 
     timeline = Timeline()
     if changes:
-        for entity, value in _standing_values(changes).items():
+        for entity, value in _standing_values(changes, starts).items():
             timeline.add(entity, changes[0][1], value)
-    for entity, when, value, _, made_by in changes:
+    for entity, when, value, made_by in changes:
         timeline.add(entity, when, value, made_by)
     return timeline
 
 
-def _standing_values(changes: list[Change]) -> dict[str, str]:
-    """Values that already held when the archive begins.
+def _standing_values(changes: list[Change], starts: list[Window]) -> dict[str, str]:
+    """Values that already held when the archive begins, where that can be known.
 
-    The recorder writes a row only when something changes, and links each row to the one before it
-    except for the first of a Home Assistant run. An entity whose first archived row is such a first
-    row had no change since the archive began, so the value it starts the run with is also its value
-    for all the time before.
+    The recorder writes a row only when something changes, except that every entity is rewritten when
+    Home Assistant starts. An entity first seen during a start had no change before it, so the value
+    it comes up with also stands for the earlier time. An entity first seen at any other moment is
+    seen changing: what it was before is the other state if it has only two, and unknown otherwise.
     """
-    first_seen: dict[str, tuple[dt.datetime, bool]] = {}
+    first_seen: dict[str, dt.datetime] = {}
+    decided: set[str] = set()
     standing: dict[str, str] = {}
-    for entity, when, value, opens_run, _ in changes:
-        seen, opened_run = first_seen.setdefault(entity, (when, opens_run))
-        if opened_run and value is not None and entity not in standing and when - seen <= _STARTUP:
-            standing[entity] = value
+    for entity, when, value, _ in changes:
+        seen = first_seen.setdefault(entity, when)
+        if entity in decided:
+            continue
+        if not any(begin <= seen <= end for begin, end in starts):
+            decided.add(entity)
+            if entity.startswith(_TWO_STATE) and value in ("on", "off"):
+                standing[entity] = "off" if value == "on" else "on"
+        elif value is not None or when - seen > _STARTUP:
+            decided.add(entity)
+            if value is not None and when - seen <= _STARTUP:
+                standing[entity] = value
     return standing
 
 
@@ -294,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
 
     house = load(args.rooms)
     calls = read_calls(args.archive)
-    timeline = read_timeline(args.archive, house, calls)
+    timeline = read_timeline(args.archive, house, calls, read_starts(args.archive))
     found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the target and moved into place, so a reader never opens a half-written table.

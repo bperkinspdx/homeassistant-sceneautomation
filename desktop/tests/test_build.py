@@ -1,5 +1,7 @@
 import datetime as dt
 import json
+import pathlib
+import tempfile
 
 import pyarrow as pa
 
@@ -10,6 +12,7 @@ from lighting_data.build import (
     cause,
     read_calls,
     read_indications,
+    read_starts,
     read_timeline,
     report,
     to_table,
@@ -61,22 +64,24 @@ def account(identifier: str | None) -> bytes | None:
 
 
 def archive_with_one_visit(tmp_path) -> Archive:
-    """An evening visit: the controller lights the lamp dimly, someone turns it up from the app, the
+    """Someone is already in the den when the history begins and leaves. Then an evening visit: the
+    controller lights the lamp dimly, someone turns it up from the app, the
     controller flashes it twice to say a limit was reached, and later the plug is switched on at the
     wall, which does not count as asking for it."""
     states = [
-        ("sensor.current_tod", "evening", None, at(2), b"\x10" * 16, None),
-        ("input_boolean.den_auto", "on", None, at(2), b"\x11" * 16, None),
-        ("light.den_lamp", "off", None, at(2), b"\x12" * 16, None),
-        ("switch.den_plug", "off", None, at(2), b"\x13" * 16, None),
-        ("sensor.unrelated", "42", None, at(2), b"\x14" * 16, None),
-        ("binary_sensor.den", "on", 10, at(3), b"\x15" * 16, None),
-        ("scene.den_level_2", at(3, 0, 1).isoformat(), 11, at(3, 0, 1), BY_SCENE, CONTROLLER),
-        ("light.den_lamp", "on", 12, at(3, 0, 2), BY_SCENE, CONTROLLER),
-        ("light.den_lamp", "on", 13, at(3, 10), BY_HAND, PERSON),
-        ("light.den_lamp", "on", 16, at(3, 12), BY_FLASH, CONTROLLER),
-        ("switch.den_plug", "on", 14, at(3, 25), b"\x16" * 16, None),
-        ("binary_sensor.den", "off", 15, at(3, 30), b"\x17" * 16, None),
+        ("sensor.current_tod", "evening", at(2), b"\x10" * 16, None),
+        ("input_boolean.den_auto", "on", at(2), b"\x11" * 16, None),
+        ("light.den_lamp", "off", at(2), b"\x12" * 16, None),
+        ("switch.den_plug", "off", at(2), b"\x13" * 16, None),
+        ("sensor.unrelated", "42", at(2), b"\x14" * 16, None),
+        ("binary_sensor.den", "off", at(2, 30), b"\x18" * 16, None),
+        ("binary_sensor.den", "on", at(3), b"\x15" * 16, None),
+        ("scene.den_level_2", at(3, 0, 1).isoformat(), at(3, 0, 1), BY_SCENE, CONTROLLER),
+        ("light.den_lamp", "on", at(3, 0, 2), BY_SCENE, CONTROLLER),
+        ("light.den_lamp", "on", at(3, 10), BY_HAND, PERSON),
+        ("light.den_lamp", "on", at(3, 12), BY_FLASH, CONTROLLER),
+        ("switch.den_plug", "on", at(3, 25), b"\x16" * 16, None),
+        ("binary_sensor.den", "off", at(3, 30), b"\x17" * 16, None),
     ]
     calls = [
         (1, BY_SCENE, at(3, 0, 1), CONTROLLER, {"domain": "scene", "service": "turn_on", "service_data": {"entity_id": "scene.den_level_2"}}),
@@ -86,7 +91,7 @@ def archive_with_one_visit(tmp_path) -> Archive:
         (6, BY_FLASH, at(3, 12, 1), CONTROLLER, {"domain": "light", "service": "turn_on", "service_data": {"entity_id": "light.den_lamp", "rgb_color": [255, 200, 0], "brightness_pct": 100}}),
         (4, b"\x20" * 16, at(3), CONTROLLER, {"domain": "timer", "service": "start", "service_data": {"entity_id": "timer.den"}}),
     ]
-    entity, state, old_state_id, when, context, user = zip(*states, strict=True)
+    entity, state, when, context, user = zip(*states, strict=True)
     archive = Archive(tmp_path / "archive")
     archive.publish(
         DAY,
@@ -95,7 +100,6 @@ def archive_with_one_visit(tmp_path) -> Archive:
                 {
                     "entity_id": pa.array(entity),
                     "state": pa.array(state),
-                    "old_state_id": pa.array(old_state_id, pa.int64()),
                     "last_updated": pa.array(when, STAMP),
                     "context_id": pa.array(context, pa.binary()),
                     "context_user_id": pa.array([account(u) for u in user], pa.binary()),
@@ -134,7 +138,8 @@ def rebuilt(tmp_path):
     described = house(tmp_path)
     root = archive_with_one_visit(tmp_path).root
     calls = read_calls(root)
-    return described, list(visits(described, read_timeline(root, described, calls), read_indications(described, calls)))
+    timeline = read_timeline(root, described, calls, read_starts(root))
+    return described, list(visits(described, timeline, read_indications(described, calls)))
 
 
 def test_the_room_definition_file_describes_each_room(tmp_path):
@@ -228,31 +233,36 @@ def test_the_report_scores_the_controllers_choices(tmp_path):
     assert "evening" in text
 
 
-def test_a_value_that_opens_a_run_also_stands_for_the_time_before():
+def test_what_held_before_the_history_begins_is_taken_only_from_what_the_rows_show():
+    restart = [(at(4, 58), at(5, 10))]
     changes = [
-        ("input_boolean.auto", at(5), "on", True, None),
-        ("light.lamp", at(5), None, True, "device"),
-        ("light.lamp", at(5, 1), "off", False, "device"),
-        ("light.other", at(6), "on", False, "device"),
-        ("light.offline", at(5), None, True, "device"),
-        ("light.offline", at(9), "on", False, "device"),
+        ("input_boolean.rewritten", at(5), "on", None),
+        ("light.reconnecting", at(5), None, "device"),
+        ("light.reconnecting", at(5, 1), "off", "device"),
+        ("light.offline", at(5), None, "device"),
+        ("light.offline", at(9), "on", "device"),
+        ("input_boolean.seen_changing", at(6), "off", None),
+        ("light.seen_changing", at(6), "on", "controller"),
     ]
 
-    assert _standing_values(changes) == {"input_boolean.auto": "on", "light.lamp": "off"}
+    assert _standing_values(changes, restart) == {
+        "input_boolean.rewritten": "on",
+        "light.reconnecting": "off",
+        "input_boolean.seen_changing": "on",
+    }
 
 
-def test_a_light_with_its_own_wall_control_is_set_by_switching_it_there(tmp_path):
-    path = tmp_path / "rooms.toml"
-    path.write_text(ROOMS_TOML.replace("lights = [", 'own_controls = ["switch.den_plug"]\nlights = ['), encoding="utf-8")
-    described = load(path)
-    root = archive_with_one_visit(tmp_path).root
+def test_start_up_spans_run_from_the_stop_before_them():
+    events = pa.table(
+        {
+            "event_type": pa.array(["homeassistant_stop", "homeassistant_start", "call_service", "homeassistant_start"]),
+            "time_fired": pa.array([at(4, 58), at(5), at(6), at(8)], STAMP),
+        }
+    )
+    archive = Archive(pathlib.Path(tempfile.mkdtemp()))
+    archive.publish(DAY, {"events": events}, completes="events")
 
-    calls = read_calls(root)
-
-    (visit,) = visits(described, read_timeline(root, described, calls), read_indications(described, calls))
-
-    assert visit.exit_look == "light.den_lamp=on@128;switch.den_plug=on"
-    assert visit.changes_by == {"controller": 1, "person": 1, "wall": 1}
+    assert read_starts(archive.root) == [(at(4, 58), at(5, 10)), (at(7, 58), at(8, 10))]
 
 
 def test_a_visit_records_where_the_sun_was_when_the_house_has_a_location(tmp_path):
@@ -261,7 +271,7 @@ def test_a_visit_records_where_the_sun_was_when_the_house_has_a_location(tmp_pat
     described = load(path)
     root = archive_with_one_visit(tmp_path).root
     calls = read_calls(root)
-    found = list(visits(described, read_timeline(root, described, calls), read_indications(described, calls)))
+    found = list(visits(described, read_timeline(root, described, calls, []), read_indications(described, calls)))
 
     (row,) = to_table(described, found).to_pylist()
 

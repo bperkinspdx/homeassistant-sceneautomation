@@ -36,6 +36,7 @@ class Timeline:
         self._values: dict[str, list[str | None]] = defaultdict(list)
         self._causes: dict[str, list[str | None]] = defaultdict(list)
         self._decided: dict[str, list[bool]] = defaultdict(list)
+        self.begins: dt.datetime | None = None
 
     def add(self, entity: str, when: dt.datetime, value: str | None, cause: str | None = None) -> None:
         """Record a change and, if known, who made it. Changes of one entity must be added in time order."""
@@ -47,19 +48,24 @@ class Timeline:
         self._times[entity].append(when)
         values.append(value)
         self._causes[entity].append(cause)
+        self.begins = when if self.begins is None else min(self.begins, when)
 
     def at(self, entity: str, when: dt.datetime) -> str | None:
         index = bisect.bisect_right(self._times[entity], when)
         return self._values[entity][index - 1] if index else None
 
     def asked(self, entity: str, when: dt.datetime) -> str | None:
-        """What the entity was last meant to be, whatever was done at its own switch since."""
-        values, causes, decided = self._values[entity], self._causes[entity], self._decided[entity]
-        for position in range(bisect.bisect_right(self._times[entity], when) - 1, -1, -1):
-            not_asked = causes[position] in _NOT_ASKED and decided[position]
-            if values[position] is not None and not not_asked:
+        """What the entity was last meant to be, whatever was done at its own switch since.
+
+        A value the device reports by itself, as when it comes back after dropping out, was not asked
+        for either. Until something has been asked, the first value known stands in.
+        """
+        values, causes = self._values[entity], self._causes[entity]
+        known = bisect.bisect_right(self._times[entity], when)
+        for position in range(known - 1, -1, -1):
+            if values[position] is not None and causes[position] not in _NOT_ASKED:
                 return values[position]
-        return None
+        return next((value for value in values[:known] if value is not None), None)
 
     def changes(self, entity: str) -> list[tuple[dt.datetime, str | None]]:
         return list(zip(self._times[entity], self._values[entity], strict=True))
@@ -219,5 +225,8 @@ def visits(
     for room in house.rooms:
         levels = Levels.of(timeline, room)
         for start, end in occupied_spans(timeline.changes(room.occupancy), room.clear_delay):
+            # A stay already under way when the history begins has no arrival to learn from.
+            if start == timeline.begins:
+                continue
             sun = position(start, *house.location) if house.location else None
             yield describe(timeline, room, levels, indications.get(room.name, []), sun, start, end)
