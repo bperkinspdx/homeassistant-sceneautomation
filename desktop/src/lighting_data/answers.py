@@ -8,16 +8,13 @@ and another when the question's fate is known. Not answering is an outcome too.
 from __future__ import annotations
 
 import datetime as dt
-import json
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-import pyarrow.compute as pc
-import pyarrow.dataset as ds
-
 from .decisions import Decision
+from .events import read_events
 
 # The tag a "why" prompt carries, followed by the name of the room it asks about.
 WHY_TAG = "lighting_why_"
@@ -48,18 +45,8 @@ class Answer:
 
 def _events(archive: Path) -> list[tuple[str, dt.datetime, dict]]:
     """Every archived event that asks the phone something or reports what came of it, in time order."""
-    events = ds.dataset(archive / "events", format="parquet", partitioning="hive").to_table(
-        columns=["event_type", "time_fired", "data_id"],
-        filter=pc.field("event_type").isin(["call_service", _ASKED, _ANSWERED, _REPLIED, _CLEARED]),
-    )
-    payloads = ds.dataset(archive / "event_data", format="parquet", partitioning="hive").to_table(
-        columns=["data_id", "shared_data"], filter=pc.field("data_id").isin(pc.unique(events["data_id"]))
-    )
-    shared = dict(zip(payloads["data_id"].to_pylist(), payloads["shared_data"].to_pylist(), strict=True))
     found = []
-    for kind, when, data_id in zip(*(events[name].to_pylist() for name in events.column_names), strict=True):
-        # Event data too large for the recorder to store is absent.
-        data = json.loads(shared.get(data_id) or "{}")
+    for kind, when, data in read_events(archive, ["call_service", _ASKED, _ANSWERED, _REPLIED, _CLEARED]):
         if kind == "call_service":
             if data.get("domain") != "notify":
                 continue
@@ -67,7 +54,7 @@ def _events(archive: Path) -> list[tuple[str, dt.datetime, dict]]:
             if not str(data["sent"].get("tag", "")).startswith(WHY_TAG):
                 continue
         found.append((kind, when, data))
-    return sorted(found, key=lambda event: event[1])
+    return found
 
 
 def read_answers(archive: Path) -> list[Answer]:

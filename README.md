@@ -30,6 +30,9 @@ of the room's lights is doing, and fires a `scene_automation_decision` event:
 Someone who walks into a room whose automation is switched off is not met with a choice, so no event
 is fired for them. An absence shorter than the room's clear delay is not a new arrival.
 
+The desktop tools read these events back as the `watched` table and report, per room, how often the
+room showed the policy's look and what the occupant did when it did not.
+
 ### Setting it up
 
 Copy `custom_components/scene_automation` into the configuration directory, restart Home Assistant,

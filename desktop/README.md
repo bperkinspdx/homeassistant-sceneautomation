@@ -60,11 +60,11 @@ from read_parquet('F:/ha-history/states/*/*.parquet', hive_partitioning = true)
 where date = '2026-12-01' and entity_id = 'light.kitchen_sink_lights';
 ```
 
-## Visits, decisions and answers (`lighting_data`)
+## Visits, decisions, answers and watched arrivals (`lighting_data`)
 
-Rebuilds three tables from the archive: every stay in a room, every moment during those stays at
-which the lighting was chosen, and every question the household was asked on the phone. The second
-is what a lighting model is trained and scored on.
+Rebuilds four tables from the archive: every stay in a room, every moment during those stays at
+which the lighting was chosen, every question the household was asked on the phone, and every
+arrival the integration watched. The second is what a lighting model is trained and scored on.
 
 ```powershell
 .\.venv\Scripts\python.exe -m lighting_data.build --archive F:\ha-history --rooms rooms.toml --out tables
@@ -132,6 +132,23 @@ to ground truth the tables have. Two kinds of question are read:
 | `room`, `decision` | for a "why" prompt, the room it asked about and the moment of the decision it followed |
 | `outcome` | `answered`, `dismissed` when it was swiped away, `no_answer` when it ran out of time, `not_asked` when the script declined to ask |
 | `answer`, `answered_at` | what was said, and when |
+
+### `watched.parquet`
+
+While the integration only watches, it fires a `scene_automation_decision` event for each arrival:
+the lighting the room ended up with, and the look its policy names for that moment. This table sets
+each beside the decision the tables hold for the same arrival, which is how the policy is judged
+before it is trusted with a light. A room that showed something other than the policy's look and
+was then changed by its occupant is a case the policy might have got right; one that was left alone
+is a case where the policy would have gone against a choice nobody minded.
+
+| Column | Meaning |
+|---|---|
+| `moment`, `room`, `slot` | when someone arrived, where, and the time-of-day slot then |
+| `look` | what each of the room's lights was doing once the lighting had settled, as JSON |
+| `policy_look`, `would_choose` | the place among the room's looks of the one the policy names, and that look as JSON; empty when the policy has no choice for the slot |
+| `agrees` | whether the room showed that look; empty when the policy has no choice or a light was out of reach |
+| `decision`, `corrected` | the moment of the tables' decision for the same arrival, and whether an occupant corrected it |
 
 Not answering is recorded like any other outcome.
 
@@ -255,8 +272,8 @@ they showed:
 .\.venv\Scripts\python.exe -m lighting_replay.daily --archive F:\ha-history --rooms rooms.toml --out tables
 ```
 
-It leaves `visits.parquet`, `decisions.parquet`, `answers.parquet`, `policy.json` and
-`reports\<date>.txt` in the output directory. Schedule it shortly after the archive.
+It leaves `visits.parquet`, `decisions.parquet`, `answers.parquet`, `watched.parquet`, `policy.json`
+and `reports\<date>.txt` in the output directory. Schedule it shortly after the archive.
 
 ### Tests
 

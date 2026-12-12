@@ -21,6 +21,7 @@ def test_a_daily_run_leaves_the_tables_a_policy_and_a_dated_report(tmp_path):
     assert pq.read_table(out / "decisions.parquet").num_rows == 3
     assert pq.read_table(out / "visits.parquet").num_rows == 1
     assert pq.read_table(out / "answers.parquet").num_rows == 0
+    assert pq.read_table(out / "watched.parquet").num_rows == 0
     assert json.loads((out / "policy.json").read_text(encoding="utf-8"))["rooms"]["den"]["layout"] == 1
 
 

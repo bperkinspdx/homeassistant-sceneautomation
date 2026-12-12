@@ -1,4 +1,4 @@
-"""Rebuild the visits, decisions and answers tables from the history archive and report what they hold.
+"""Rebuild the visits, decisions, answers and watched tables from the history archive and report what they hold.
 
 Usage: python -m lighting_data.build --archive <archive directory> --rooms <rooms.toml> --out <directory>
 """
@@ -22,6 +22,8 @@ from .answers import Answer, linked, read_answers
 from .decisions import ADJUSTMENTS, CORRECTION, Decision, decisions
 from .rooms import House, load
 from .visits import CAUSES, Timeline, Visit, visits
+from .watched import Watched, read_watched
+from .watched import linked as linked_to_decisions
 
 _ABSENT = {"unavailable", "unknown"}
 # Entities settle within minutes of a Home Assistant start; a value that appears later is a change.
@@ -370,7 +372,23 @@ def answers_table(answers: list[Answer]) -> pa.Table:
     )
 
 
-def report(found: list[Visit], made: list[Decision], answers: list[Answer] = ()) -> str:
+def watched_table(watched: list[Watched]) -> pa.Table:
+    return pa.table(
+        {
+            "moment": pa.array([w.moment for w in watched], pa.timestamp("us", tz="UTC")),
+            "room": pa.array([w.room for w in watched], pa.string()),
+            "slot": pa.array([w.slot for w in watched], pa.string()),
+            "look": pa.array([json.dumps(w.look, sort_keys=True) for w in watched], pa.string()),
+            "policy_look": pa.array([w.policy_look for w in watched], pa.int16()),
+            "would_choose": pa.array([w.would_choose and json.dumps(w.would_choose, sort_keys=True) for w in watched], pa.string()),
+            "agrees": pa.array([w.agrees for w in watched], pa.bool_()),
+            "decision": pa.array([w.decision for w in watched], pa.timestamp("us", tz="UTC")),
+            "corrected": pa.array([w.corrected for w in watched], pa.bool_()),
+        }
+    )
+
+
+def report(found: list[Visit], made: list[Decision], answers: list[Answer] = (), watched: list[Watched] = ()) -> str:
     """Per room: who or what the stays were, and how the lighting chosen at each decision fared."""
     lines = []
     by_room: dict[str, list[Visit]] = defaultdict(list)
@@ -419,6 +437,17 @@ def report(found: list[Visit], made: list[Decision], answers: list[Answer] = ())
         by_question[answer.question][answer.outcome] += 1
     for question, outcomes in sorted(by_question.items()):
         lines.append(f"asked on the phone, {question}: " + ", ".join(f"{outcome} {count}" for outcome, count in outcomes.most_common()))
+    by_watched_room: dict[str, list[Watched]] = defaultdict(list)
+    for arrival in watched:
+        by_watched_room[arrival.room].append(arrival)
+    for room, arrivals in sorted(by_watched_room.items()):
+        same = [a for a in arrivals if a.agrees]
+        other = [a for a in arrivals if a.agrees is False]
+        lines.append(
+            f"watched by the integration, {room}: {len(arrivals)} arrivals; the room showed the policy's look in {len(same)} "
+            f"(an occupant then changed {sum(bool(a.corrected) for a in same)}), something else in {len(other)} "
+            f"(changed {sum(bool(a.corrected) for a in other)}), no comparison in {len(arrivals) - len(same) - len(other)}"
+        )
     return "\n".join(lines)
 
 
@@ -433,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--archive", type=Path, required=True, help="directory that holds the history archive")
     parser.add_argument("--rooms", type=Path, required=True, help="TOML file that defines the rooms")
-    parser.add_argument("--out", type=Path, required=True, help="directory to write the three tables to")
+    parser.add_argument("--out", type=Path, required=True, help="directory to write the tables to")
     args = parser.parse_args(argv)
 
     house = load(args.rooms)
@@ -442,12 +471,14 @@ def main(argv: list[str] | None = None) -> int:
     found = sorted(visits(house, timeline, read_indications(house, calls)), key=lambda visit: visit.start)
     made = sorted(decisions(house, timeline, found), key=lambda decision: decision.moment)
     answers = linked(read_answers(args.archive), made)
+    watched = linked_to_decisions(read_watched(args.archive), made)
     args.out.mkdir(parents=True, exist_ok=True)
     _write(to_table(house, found), args.out / "visits.parquet")
     _write(decisions_table(house, made), args.out / "decisions.parquet")
     _write(answers_table(answers), args.out / "answers.parquet")
-    print(report(found, made, answers))
-    print(f"{len(found)} visits, {len(made)} decisions and {len(answers)} answers written to {args.out}")
+    _write(watched_table(watched), args.out / "watched.parquet")
+    print(report(found, made, answers, watched))
+    print(f"{len(found)} visits, {len(made)} decisions, {len(answers)} answers and {len(watched)} watched arrivals written to {args.out}")
     return 0
 
 
