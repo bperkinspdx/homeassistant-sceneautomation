@@ -1,0 +1,8 @@
+{
+  "name": "scene-automation-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
