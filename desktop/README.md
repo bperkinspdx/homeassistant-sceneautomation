@@ -119,19 +119,21 @@ a stay ends the choice before it and is not a decision of its own.
 ### `answers.parquet`
 
 Home Assistant can ask the household things on the phone, and what comes back is the nearest thing
-to ground truth the tables have. Two kinds of question are read:
-
-- a "why" prompt, a notification with a reply box sent after a lighting adjustment and tagged
-  `lighting_why_<room>`;
-- a phone question, put by a script that fires a `phone_question_asked` event when it asks and a
-  `phone_question_answered` event when the question's fate is known.
+to ground truth the tables have. A question is put by a script that fires a `phone_question_asked`
+event when it asks. Everything that becomes of the question then fires a `phone_question_answered`
+event, as often as it happens: an answer on the phone or on the questions page, a changed or removed
+answer, a swipe, the notification running out. A "why" prompt, asked after a lighting adjustment, is
+one of those questions (`lighting_why`, with the room among its details). The archive also holds
+"why" prompts that were notifications of their own, tagged `lighting_why_<room>`; those are read
+from the notification and from what the phone reported under its tag.
 
 | Column | Meaning |
 |---|---|
 | `asked_at`, `question`, `experiment`, `message` | when it was asked, which question (`why`, or the script's id for it), what it was for, and its wording |
-| `room`, `decision` | for a "why" prompt, the room it asked about and the moment of the decision it followed |
-| `outcome` | `answered`, `dismissed` when it was swiped away, `no_answer` when it ran out of time, `not_asked` when the script declined to ask |
-| `answer`, `answered_at` | what was said, and when |
+| `room`, `decision` | the room it asked about, if any, and the moment of the decision it followed |
+| `outcome` | where it stands: `answered`, `dismissed` when it was swiped away, `no_answer` when it ran out of time, `not_asked` when the script declined to ask. A removed answer leaves what happened to the notification |
+| `answer`, `answered_at` | the newest answer, and when it was given |
+| `first_outcome` | what happened first. A question answered hours later on the page is `answered` with a `first_outcome` of `no_answer`, and going unanswered at the time is a signal of its own |
 
 ### `watched.parquet`
 

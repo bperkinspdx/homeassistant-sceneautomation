@@ -1,8 +1,14 @@
 """Answers: what the household said when it was asked something on the phone.
 
-Two kinds of question reach the phone. A "why" prompt follows a lighting adjustment and offers a
-reply box. A phone question is put by the `Ask on Phone` script, which fires an event when it asks
-and another when the question's fate is known. Not answering is an outcome too.
+A question is put by the `Ask on Phone` script, which fires an event when it asks. Everything that
+then becomes of the question fires another: an answer on the phone or on the questions page, a
+changed or removed answer, a swipe, the notification running out. The newest answer is the one a
+question has, and what happened first is kept beside it, because not answering at the time is an
+outcome too.
+
+A "why" prompt follows a lighting adjustment. It is one of the script's questions; the archive also
+holds "why" prompts that were notifications of their own, and those are read from the notification
+and from what the phone reported under its tag.
 """
 
 from __future__ import annotations
@@ -16,7 +22,11 @@ from pathlib import Path
 from .decisions import Decision
 from .events import read_events
 
-# The tag a "why" prompt carries, followed by the name of the room it asks about.
+# What a "why" prompt is called in the table, whichever way it reached the phone.
+WHY = "why"
+# The id the script asks a "why" prompt under, which is also what its answers are for.
+WHY_ASKED_AS = "lighting_why"
+# The tag of a "why" prompt that is a notification of its own, followed by the room it asks about.
 WHY_TAG = "lighting_why_"
 # How long a "why" prompt stays on the phone when its notification does not say.
 _WHY_SECONDS = 300
@@ -27,6 +37,9 @@ _TIMED_OUT = dt.timedelta(seconds=5)
 _ASKED_AFTER = dt.timedelta(minutes=2)
 
 _ASKED, _ANSWERED = "phone_question_asked", "phone_question_answered"
+# An answer and its removal are the household's word on a question. The other outcomes only say
+# what happened to the notification, so they never undo an answer given earlier.
+_DECIDES = {"answered", "retracted"}
 _REPLIED, _CLEARED = "mobile_app_notification_action", "mobile_app_notification_cleared"
 
 
@@ -40,6 +53,7 @@ class Answer:
     outcome: str
     answer: str | None
     answered_at: dt.datetime | None
+    first_outcome: str
     decision: dt.datetime | None = None
 
 
@@ -61,32 +75,40 @@ def read_answers(archive: Path) -> list[Answer]:
     """Every question put to the phone in the archive, with what became of it."""
     events = _events(archive)
     asked: dict[str, tuple[dt.datetime, dict]] = {}
+    fates: dict[str, list[tuple[dt.datetime, dict]]] = defaultdict(list)
     responses: dict[str, list[tuple[str, dt.datetime, dict]]] = defaultdict(list)
-    found: list[Answer] = []
     for kind, when, data in events:
         if kind == _ASKED:
             asked[data.get("ask_id")] = (when, data)
+        elif kind == _ANSWERED:
+            fates[data.get("ask_id")].append((when, data))
         elif kind in (_REPLIED, _CLEARED):
             responses[data.get("tag")].append((kind, when, data))
-        elif kind == _ANSWERED:
-            put_at, question = asked.pop(data.get("ask_id"), (when, {}))
-            answered = data.get("outcome") == "answered"
-            found.append(
-                Answer(
-                    asked_at=put_at,
-                    question=data.get("question") or "adhoc",
-                    experiment=data.get("experiment"),
-                    room=None,
-                    message=question.get("message"),
-                    outcome=data.get("outcome") or "no_answer",
-                    answer=str(data["answer"]) if answered and data.get("answer") is not None else None,
-                    answered_at=when if answered else None,
-                )
-            )
-    for kind, when, data in events:
-        if kind == "call_service":
-            found.append(_why(when, data, responses[data["sent"]["tag"]]))
+    found = [_asked(asked.get(ask_id), became) for ask_id, became in fates.items() if ask_id]
+    found += [_why(when, data, responses[data["sent"]["tag"]]) for kind, when, data in events if kind == "call_service"]
     return sorted(found, key=lambda answer: answer.asked_at)
+
+
+def _asked(put: tuple[dt.datetime, dict] | None, became: list[tuple[dt.datetime, dict]]) -> Answer:
+    """What became of one of the script's questions, from everything fired about it, in time order."""
+    first_at, first = became[0]
+    asked_at, question = put or (first_at, {})
+    decided = [fate for fate in became if fate[1].get("outcome") in _DECIDES]
+    answered = decided[-1] if decided and decided[-1][1].get("outcome") == "answered" else None
+    left = [data.get("outcome") for _, data in became if data.get("outcome") not in _DECIDES]
+    why = (first.get("question") or question.get("question")) == WHY_ASKED_AS
+    room = (question.get("details") or {}).get("room")
+    return Answer(
+        asked_at=asked_at,
+        question=WHY if why else first.get("question") or question.get("question") or "adhoc",
+        experiment=first.get("experiment") or question.get("experiment"),
+        room=str(room) if room else None,
+        message=question.get("title") if why else question.get("message"),
+        outcome="answered" if answered else left[-1] if left else "no_answer",
+        answer=str(answered[1]["answer"]) if answered and answered[1].get("answer") is not None else None,
+        answered_at=answered[0] if answered else None,
+        first_outcome=first.get("outcome") or "no_answer",
+    )
 
 
 def _why(asked_at: dt.datetime, prompt: dict, responses: list[tuple[str, dt.datetime, dict]]) -> Answer:
@@ -96,15 +118,17 @@ def _why(asked_at: dt.datetime, prompt: dict, responses: list[tuple[str, dt.date
     during = [response for response in responses if asked_at <= response[1] <= expires + _TIMED_OUT]
     reply = next((response for response in during if response[0] == _REPLIED and response[2].get("reply_text")), None)
     swiped = next((response for response in during if response[0] == _CLEARED and response[1] < expires - _TIMED_OUT), None)
+    outcome = "answered" if reply else "dismissed" if swiped else "no_answer"
     return Answer(
         asked_at=asked_at,
-        question="why",
-        experiment=None,
+        question=WHY,
+        experiment=WHY_ASKED_AS,
         room=str(sent["tag"])[len(WHY_TAG) :],
         message=prompt.get("title"),
-        outcome="answered" if reply else "dismissed" if swiped else "no_answer",
+        outcome=outcome,
         answer=reply[2]["reply_text"] if reply else None,
         answered_at=reply[1] if reply else None,
+        first_outcome=outcome,
     )
 
 

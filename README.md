@@ -9,8 +9,8 @@ There are three parts:
 - `desktop` holds the tools that run on an ordinary computer: an archive of Home Assistant's
   history, the tables built from it, the replay that scores a policy against the past, and the
   step that derives each room's looks and policy. See [desktop/README.md](desktop/README.md).
-- `frontend` holds a dashboard card for marking zones in a room whose radar reports where each
-  person is.
+- `frontend` holds two dashboard cards: one for marking zones in a room whose radar reports where
+  each person is, and one for answering the questions Home Assistant puts on a phone.
 
 ## The integration
 
@@ -82,3 +82,70 @@ names offered), `width`, `depth` and `unit` are optional too: the unit comes fro
 target's `x` entity, and the map defaults to 25 by 20 feet.
 
 The card's geometry has tests: `node --test` in `frontend`.
+
+## Answering questions
+
+What the household says when asked is the nearest thing to ground truth the tables have, and a
+notification is a poor place to say it: it is gone in minutes, it shows three buttons at most, and
+an answer cannot be taken back. `frontend/questions-card.js` is a dashboard card that lists every
+question put on the phone, newest first, in two parts: those still to answer, and those answered.
+
+- A question is answered by tapping one of its answers or typing another, days later if need be.
+- An answer can be changed or removed. The newest answer is the one a question has.
+- Each question says what became of its notification: still on the phone, not answered, swiped
+  away, or when and where it was answered.
+- Opened with `?ask=<ask_id>` in the address, the card scrolls to that question and outlines it, so
+  a notification that links to the page lands on its own question.
+
+The card reads the history of one sensor and calls one script, both of which the configuration
+provides.
+
+The sensor holds one event per state: its state is the moment of the event, and its attributes are
+`event` (`asked` or `answered`), `ask_id`, and for a question `title`, `message`, `choices`,
+`minutes`, `question` and `experiment`, or for what became of it `outcome` (`answered`, `retracted`,
+`dismissed`, `no_answer`), `answer` and `source` (`phone` or `page`). A sensor that copies two
+events does it:
+
+```yaml
+template:
+  - triggers:
+      - trigger: event
+        event_type:
+          - phone_question_asked
+          - phone_question_answered
+    sensor:
+      - name: Phone Question Log
+        unique_id: phone_question_log
+        state: "{{ trigger.event.time_fired.isoformat() }}"
+        attributes:
+          event: "{{ trigger.event.event_type | replace('phone_question_', '') }}"
+          ask_id: "{{ trigger.event.data.get('ask_id') }}"
+          title: "{{ trigger.event.data.get('title') }}"
+          message: "{{ trigger.event.data.get('message') }}"
+          choices: "{{ trigger.event.data.get('options') }}"
+          minutes: "{{ trigger.event.data.get('minutes') }}"
+          question: "{{ trigger.event.data.get('question') }}"
+          experiment: "{{ trigger.event.data.get('experiment') }}"
+          outcome: "{{ trigger.event.data.get('outcome') }}"
+          answer: "{{ trigger.event.data.get('answer') }}"
+          source: "{{ trigger.event.data.get('source') }}"
+```
+
+The script is called with `ask_id`, the `question` and `experiment` the question was asked with, and
+`answer`; without `answer` it removes the answer the question had. It fires the
+`phone_question_answered` event that the sensor then copies, which is how the answer comes to show
+on the card.
+
+To use it, copy the file into `www/scene-automation/` in the configuration directory, add
+`/local/scene-automation/questions-card.js` to the dashboard resources as a JavaScript module, and
+add the card to a view:
+
+```yaml
+type: custom:scene-automation-questions
+entity: sensor.phone_question_log
+script: script.answer_phone_question
+```
+
+`title` and `days` (how far back the card reads to begin with, 14 unless set) are optional.
+
+How the card reads questions out of the events has tests, run with the other card's.

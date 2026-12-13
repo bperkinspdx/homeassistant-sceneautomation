@@ -367,6 +367,7 @@ def answers_table(answers: list[Answer]) -> pa.Table:
             "outcome": pa.array([a.outcome for a in answers], pa.string()),
             "answer": pa.array([a.answer for a in answers], pa.string()),
             "answered_at": pa.array([a.answered_at for a in answers], pa.timestamp("us", tz="UTC")),
+            "first_outcome": pa.array([a.first_outcome for a in answers], pa.string()),
             "decision": pa.array([a.decision for a in answers], pa.timestamp("us", tz="UTC")),
         }
     )
